@@ -805,7 +805,10 @@ function main()
     end
     function checkpoint()
         temp_path = "$(config_path).$(getpid())"
-        Arrow.write(temp_path, all_configs)
+        # write a copy: Arrow.write yields to other tasks, and the sweep's tasks add rows and
+        # change statuses meanwhile, which left the column lengths in the file's metadata out
+        # of step with the data written (unreadable string and list columns); copy does not yield
+        Arrow.write(temp_path, copy(all_configs))
         mv(temp_path, config_path; force=true)
     end
 
