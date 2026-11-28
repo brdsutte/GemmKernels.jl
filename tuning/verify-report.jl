@@ -9,7 +9,9 @@ using Arrow, DataFrames, Printf
 
 file = ARGS[1]
 outdir = length(ARGS) >= 2 ? ARGS[2] : dirname(abspath(file))
-df = DataFrame(Arrow.Table(file))
+# read the whole file into memory rather than memory-mapping it: a running tuner replaces it
+# every minute or so, which can crash a reader that maps it
+df = DataFrame(Arrow.Table(read(file)))
 
 const RAN = ["success", "slow", "invalid_result"]
 ran = df[in(RAN).(df.status), :]
