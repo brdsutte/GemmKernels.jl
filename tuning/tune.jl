@@ -934,8 +934,19 @@ function main()
     # One measurement worker serves all problems (until it crashes), sized for the largest:
     # starting a new one for every problem, at the same time as 64 compilation workers, took
     # about 140 s per problem in the 28 November sweep.
-    measurement_gpu_mem_target = maximum(p -> sizeof(p) + extra_gpu_memory(p), problems) + 32*2^20
-    measurement_cpu_mem_target = 3*maximum(sizeof, problems)
+    #
+    # Its memory limits need headroom: with only 32 MiB of GPU memory beyond the problem's
+    # tensors (and a heap-size hint of 3x their size), measuring slowed down fivefold after
+    # about 3,000 configurations in a run on TC1 on 29 November (0.05 -> 0.27 s per
+    # configuration, while preparing stayed at 0.035 s): every measurement allocates temporary
+    # copies of the output, and once the limit is reached each allocation forces a full garbage
+    # collection, whose cost grows with the worker's heap. GK_MEASURE_GPU_HEADROOM and
+    # GK_MEASURE_HEAP_MIN (MiB) set the headroom; GK_MEASURE_GPU_HEADROOM=32 and
+    # GK_MEASURE_HEAP_MIN=0 restore the old limits.
+    measurement_gpu_headroom = parse(Int, get(ENV, "GK_MEASURE_GPU_HEADROOM", "2048")) * 2^20
+    measurement_heap_min = parse(Int, get(ENV, "GK_MEASURE_HEAP_MIN", "4096")) * 2^20
+    measurement_gpu_mem_target = maximum(p -> sizeof(p) + extra_gpu_memory(p), problems) + measurement_gpu_headroom
+    measurement_cpu_mem_target = max(3*maximum(sizeof, problems), measurement_heap_min)
     measurement_worker = Ref{Any}(nothing)
 
     for (problem_idx, problem) in enumerate(problems)
