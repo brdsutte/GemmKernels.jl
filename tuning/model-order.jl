@@ -1,8 +1,10 @@
 # A model-guided search order for the tuner (GK_STRATEGY=model): see tuning/MODEL-ORDER.md.
 #
 # This file has no dependencies beyond Base, so that it can also be used without a GPU (e.g.
-# by tuning/replay-order.jl). It uses no measured times: only the contraction, the code base's
-# rules for which configurations are valid and how they copy data, and properties of the GPU.
+# by tuning/replay-order.jl). Revision 1 uses no measured times: only the contraction, the code
+# base's rules for which configurations are valid and how they copy data, and properties of the
+# GPU. Revision 2 (the default) adds a few factors calibrated on measurements of the TCs that
+# were not held out (see MODEL-ORDER.md).
 
 module ModelOrder
 
@@ -141,6 +143,22 @@ barriers(k) = k == "singlestage" ? 2 : k == "pipelined" ? 3 : k == "pipelined_ng
 const GLOBAL_LATENCY = 600.0    # cycles, an L2 hit
 const BARRIER_CYCLES = 40.0
 
+# The model's revision (see MODEL-ORDER.md): 2 (the default) or 1 (GK_MODEL_REVISION=1).
+const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "2"))
+REVISION in (1, 2) || error("GK_MODEL_REVISION must be 1 or 2, not $REVISION")
+
+# Revision 2: factors calibrated on the TCs that were not held out (9-14, 19-30; 8,936
+# configurations timed in the 28 November 2026 sweep, robust regression of log(measured /
+# estimated time) with an offset per TC): the time of each kernel relative to singlestage's,
+# partial edge tiles, and no overhead for default indexing.
+const KERNEL_FACTOR_REV2 = Dict("singlestage" => 1.0, "pipelined" => 1.938, "pipelined_ng" => 2.223,
+                                "pipelined_async_2" => 1.788, "pipelined_async_3" => 1.788, "pipelined_async_4" => 1.788,
+                                "pipelined_async_db_2" => 2.370, "pipelined_async_db_3" => 2.370, "pipelined_async_db_4" => 2.370)
+const PARTIAL_FACTOR_REV2 = 0.868
+kernel_factor(k) = REVISION == 1 ? 1.0 : KERNEL_FACTOR_REV2[k]
+partial_factor(edge) = REVISION == 1 || edge != "partial" ? 1.0 : PARTIAL_FACTOR_REV2
+indexing_overhead(indexing) = REVISION == 1 && indexing == "default" ? 1.10 : 1.0
+
 # ------------------------------------------------------------------------------------------
 # The structural part of a configuration, and its estimate apart from the layout
 
@@ -229,7 +247,7 @@ function estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, effA, effB, ef
     s.split_k > 1 && (block += 8 * s.BM * s.BN / gpu.global_bytes)  # partial tiles' round trip
 
     hiding = min(1.0, r_eff * warps / needed_warps(s.kernel))
-    overhead = s.indexing == "default" ? 1.10 : 1.0
+    overhead = indexing_overhead(s.indexing) * kernel_factor(s.kernel) * partial_factor(s.edge)
     per_sm * block / hiding * overhead
 end
 
@@ -389,6 +407,15 @@ const REPEAT_PENALTY = 0.03
 const GROUPING = get(ENV, "GK_MODEL_GROUP", "levels")
 GROUPING in ("levels", "tile") || error("GK_MODEL_GROUP must be levels or tile, not $GROUPING")
 
+# Revision 2: the penalty grows with the logarithm of the count, 1 + 0.2 log2(1 + count),
+# instead of 3% per earlier candidate. With 3% per candidate, popular block shapes reached
+# factors of 10-25 after a few thousand candidates, so that their best configurations came
+# after poorly rated ones of rare block shapes (in a replay against the 28 November sweep, only
+# 14 of the 52 configurations within 10% of their TC's best made it into the order of the
+# non-held-out TCs, against 17 with the logarithmic penalty). The spreading over block shapes
+# at the start of the order remains. (Revision 1 had 9 of the 52 in its order.)
+penalty_factor(count) = REVISION == 1 ? 1 + REPEAT_PENALTY * count : 1 + 0.2 * log2(1 + count)
+
 block_of(c) = (c.BLOCK_M, c.BLOCK_N, c.BLOCK_K)
 group_of(c) = (c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N, c.OP_M, c.OP_N, c.OP_K)
 kernel_group_of(c) = (group_of(c)..., c.kernel_str)
@@ -421,7 +448,7 @@ function diversify(candidates, limit)
         t, c = candidates[idx[k]]
         pen = penalty(c)
         if pen != used
-            heappush!(heap, (t * (1 + REPEAT_PENALTY * pen), g, k, pen))
+            heappush!(heap, (t * penalty_factor(pen), g, k, pen))
             continue
         end
         push!(out, candidates[idx[k]])
@@ -431,7 +458,7 @@ function diversify(candidates, limit)
         if k < length(idx)
             t2, c2 = candidates[idx[k+1]]
             pen2 = penalty(c2)
-            heappush!(heap, (t2 * (1 + REPEAT_PENALTY * pen2), g, k + 1, pen2))
+            heappush!(heap, (t2 * penalty_factor(pen2), g, k + 1, pen2))
         end
     end
     out

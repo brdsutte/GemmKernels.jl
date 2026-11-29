@@ -10,7 +10,9 @@
 #   GK_COMPARE_STRATEGIES  default: random,model; each an order (GK_STRATEGY), optionally with
 #                          a first-measurement filter (GK_FILTER), e.g. random+events
 #   GK_COMPARE_BUDGET      seconds of sweeping per TC and run (default 1800)
-#   GK_COMPARE_REPS        repetitions (default 1)
+#   GK_COMPARE_REPS        repetitions (default 1); repetition r runs with GK_SEED=r (the same
+#                          random order for every strategy in a repetition), unless
+#                          GK_COMPARE_SEED=0 leaves the random orders unseeded
 #   GK_COMPARE_DIR         results directory (default tuning/orders)
 #   GK_JULIA               julia command (default "julia +1.11")
 set -euo pipefail
@@ -41,7 +43,8 @@ for rep in $(seq 1 "$REPS"); do
             rm -f "$out" "$out.version"
             step "TC$tc $s r$rep: tuning for $BUDGET s"
             order_="${s%%+*}"; filter_=profiler; [[ "$s" == *+* ]] && filter_="${s#*+}"
-            GK_PROBLEMS=$tc GK_STRATEGY=$order_ GK_FILTER=$filter_ GK_CONFIGS="$out" GK_EXHAUSTIVE=1 \
+            seed_=$rep; [ "${GK_COMPARE_SEED:-1}" = 0 ] && seed_=
+            GK_SEED=$seed_ GK_PROBLEMS=$tc GK_STRATEGY=$order_ GK_FILTER=$filter_ GK_CONFIGS="$out" GK_EXHAUSTIVE=1 \
             GK_PROBLEM_TIME_LIMIT=$BUDGET GK_SWEEP_ONLY=1 GK_NO_SYSTEMD=1 \
                 $JULIA --project --heap-size-hint=5G tune.jl > "$DIR/$s-tc$tc-r$rep.log" 2>&1 \
                 || { step "TC$tc $s r$rep: tune.jl failed, see $DIR/$s-tc$tc-r$rep.log"; tail -20 "$DIR/$s-tc$tc-r$rep.log"; continue; }

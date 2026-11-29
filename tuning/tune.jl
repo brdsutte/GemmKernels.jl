@@ -94,6 +94,13 @@ const PROBLEM_TIME_LIMIT = let v = strip(get(ENV, "GK_PROBLEM_TIME_LIMIT", ""))
     isempty(v) ? nothing : parse(Float64, v)
 end
 
+# GK_SEED (an integer), if set, seeds the random order of every problem (and the model order's
+# random slots), so that runs are reproducible and repetitions with different seeds can be
+# compared; unset, every run draws a different random order, as before.
+const SEED = let v = strip(get(ENV, "GK_SEED", ""))
+    isempty(v) ? nothing : parse(Int, v)
+end
+
 # How the first measurement of a configuration filters out slow ones (GK_FILTER):
 # - "profiler" (the default, as before): one measurement with the profiler; slower than 3x the
 #   baseline (cuTENSOR) -> "slow", otherwise measured in full.
@@ -1094,6 +1101,8 @@ function main()
             @sync begin
                 # Job queue
                 job_submitter = errormonitor(@async begin
+                    # the task's own random number generator draws the random order
+                    SEED === nothing || Random.seed!(SEED)
                     for config in config_iterator(problem)
                         try
                             # only process new configurations

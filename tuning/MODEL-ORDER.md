@@ -109,6 +109,50 @@ shape, the same tile shape, the same tile shape and kernel), 3% for each: the fi
 configurations then cover 22-23 block shapes and 170-200 tile shapes. `GK_MODEL_GROUP=tile`
 restores revision 0.
 
+**Revision 2** (29 November 2026, `GK_MODEL_REVISION=2`, the default; `GK_MODEL_REVISION=1`
+restores revision 1). The GPU comparison of revision 1 with random order on eight held-out TCs
+(29 November) found it better on 5 and much worse on TC8, and an analysis of its estimates
+against the random runs (`model-miss.jl`) found the same errors on all eight. How revision 2
+was made, so that the held-out TCs still test it:
+
+- It only fixes errors that also show on the TCs that were *not* held out (9-14, 19-30), in
+  the 28 November sweep (the same errors did: every other kernel 1.6-2.3 times slower relative
+  to singlestage than estimated, no measurable cost of default indexing, partial edge tiles
+  faster than estimated, good configurations missing from the order).
+- Its parameters were fitted on those TCs only: a robust regression (Huber weights) of
+  log(measured / estimated time) over their 8,936 timed configurations, with an offset per TC.
+- Choices between variants were made with a replay against the same sweep, on those TCs only
+  (`rev2/` scripts: a Python port of this file, checked to give identical estimates on all
+  709,884 configurations of the sweep and the same order up to ties). Unlike
+  `replay-order.jl`, that replay uses the real order, so configurations the order leaves out
+  are only reached through the random slots.
+- The held-out TCs are used once, afterwards: one replay against the 28 November sweep, then
+  the GPU comparison.
+
+Changes:
+
+1. Time factors per kernel, relative to singlestage: pipelined 1.938, pipelined_ng 2.223,
+   pipelined_async_<n> 1.788, pipelined_async_db_<n> 2.370 (the model's pipelining and
+   latency terms favoured them about twice too much).
+2. Partial edge tiles: factor 0.868.
+3. Default indexing: no overhead (was 10%; fitted 1.02).
+4. The diversification penalty grows with the logarithm of the count, 1 + 0.2 log2(1 +
+   count), instead of 3% per earlier candidate (see `penalty_factor`).
+
+Not changed, after testing on the non-held-out TCs: keeping the best 2 layouts per choice of
+column-major tensors instead of the best 4 overall, and ranking configurations over the
+model's register estimate last instead of leaving them out (no difference in the replay). A
+padding term was fitted too, but with the implausible sign (more padding faster), and left out.
+
+Replay on the 18 non-held-out TCs (the sweep's timed configurations; best found after the
+given number of them, relative to the sweep's best; geometric mean over the TCs):
+
+| Order | after 10 | after 25 | after 50 | after 100 | after 200 | first within 10% |
+|---|---|---|---|---|---|---|
+| random | 1.906 | 1.401 | 1.254 | 1.164 | 1.079 | 156 |
+| revision 1 | 1.175 | 1.146 | 1.122 | 1.091 | 1.051 | 52 |
+| revision 2 | 1.099 | 1.071 | 1.062 | 1.051 | 1.030 | 8 |
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada
