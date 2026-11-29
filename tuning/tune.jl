@@ -329,6 +329,18 @@ function prepare_config(problem, config, fake=false)
     return "success"
 end
 
+# Stop the processes a worker started, such as a ptxas compiling a huge kernel: removing a
+# worker that timed out does not stop them (in the 28 November sweep a ptxas kept running
+# for over 20 minutes after its worker was gone).
+function kill_children(worker)
+    try
+        ospid = Distributed.worker_from_id(worker).config.ospid
+        ospid === nothing || run(ignorestatus(`pkill -KILL -P $ospid`))
+    catch err
+        @warn "Could not stop the processes of worker $worker: $(sprint(showerror, err))"
+    end
+end
+
 # take time measurements
 function measure_config(problem, config, max_time, filter = "profiler", verify_all = false)
     @info "Measuring $(repr_row(config))"
@@ -336,10 +348,21 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
     @assert state !== nothing
     (; data, args, params) = state
 
+    # a result to verify, for a configuration found slow (GK_VERIFY=all)
+    function slow_result()
+        verify_all || return nothing
+        CUDA.@sync initialize_data(problem, data...; params...)
+        adapt(Array, execute(problem, data...; args...))
+    end
+
     # warm-up
+    first_run = 0.0
     warmup = @elapsed begin
         try
-            execute(problem, data...; args...)
+            first_run = @elapsed begin
+                execute(problem, data...; args...)
+                synchronize()
+            end
         catch err
             log = sprint(Base.showerror, err)
 
@@ -359,6 +382,15 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             return "unknown_error_during_measure", Float64[], nothing, (), nothing
         end
 
+        # A configuration whose first run (which also loads the kernel) takes seconds is
+        # hopelessly slow: stop here rather than run it six more times, which overran the
+        # 60 s time limit for 7 pipelined configurations of TC20-27 in the 28 November sweep
+        # (about 10 s per run, against 2 ms for the best).
+        if first_run > max(2.0, 10 * max_time)
+            @info "Configuration is far too slow: first run $(prettytime(first_run))"
+            return "slow", [first_run], slow_result(), (; warmup = first_run), nothing
+        end
+
         # compile every other GPU kernel this function launches *before* the first
         # CUDA.@profile below. With CUDA.jl 5.11 / GPUCompiler 1.17, compiling a new kernel
         # after CUDA.@profile within the same call fails with
@@ -368,13 +400,6 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         initialize_data(problem, data...; params...)
         adapt(Array, execute(problem, data...; args...))
         synchronize()
-    end
-
-    # a result to verify, for a configuration found slow (GK_VERIFY=all)
-    function slow_result()
-        verify_all || return nothing
-        CUDA.@sync initialize_data(problem, data...; params...)
-        adapt(Array, execute(problem, data...; args...))
     end
 
     # first measurement: check if the configuration is even worth measuring
@@ -1083,6 +1108,7 @@ function main()
                                 config.status = "crashed_during_compile"
                                 log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
                                 @error "Unexpected exception on worker $worker\n$log"
+                                kill_children(worker)
                                 try
                                     rmprocs(worker; waitfor=30)
                                 catch err
@@ -1219,6 +1245,7 @@ function main()
                                 config.status = "crashed_during_measure"
                                 log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
                                 @error "Unexpected exception on worker $worker\n$log"
+                                kill_children(worker)
                                 try
                                     rmprocs(worker; waitfor=30)
                                 catch err

@@ -10,6 +10,8 @@
 #   statuses: comma-separated (default crashed_during_measure,crashed_during_compile,
 #             unknown_error_during_measure,unknown_error_during_prepare)
 #   GK_REPRO_LIMIT: seconds per step (default 600)
+#   GK_REPRO_STACK: if set, compile on a task with a stack of this many bytes (to test whether
+#             a StackOverflowError in LLVM's code generation goes away with a larger stack)
 
 using Distributed
 
@@ -36,9 +38,17 @@ const WORKER_CODE = quote
     function compile(config)
         (; problem, data, reference) = STATE[]
         params = create_params(config)
+        stack = parse(Int, get(ENV, "GK_REPRO_STACK", "0"))
         t = @elapsed args = try
-            prepare(problem, data...; params...)
+            if stack > 0
+                task = Task(() -> prepare(problem, data...; params...), stack)
+                schedule(task)
+                fetch(task)
+            else
+                prepare(problem, data...; params...)
+            end
         catch err
+            err isa TaskFailedException && (err = err.task.result)
             msg = first(replace(sprint(showerror, err), r"\s+" => " "), 300)
             return (err isa GemmKernels.ConfigError ? :rejected : :error, msg)
         finally
@@ -103,7 +113,7 @@ function main()
     w = start_worker()
     for g in groupby(sel, :name)
         problem = problems[g.name[1]]
-        println("== $(problem.name)")
+        println("== $(problem.name)"); flush(stdout)
         remotecall_fetch(setup, w, problem)
         for r in eachrow(g)
             config = NamedTuple{Tuple(Symbol.(cols))}(Tuple(r[c] for c in cols))
@@ -128,6 +138,7 @@ function main()
             end
             println("   $(r.status): $(row.config)\n      -> compile $(row.compile_s) s, first run $(row.first_run_s) s, valid $(row.valid), $(row.time_us) μs: $(row.outcome)")
             push!(rows, row)
+            flush(stdout)
             if row.outcome != "ok" && !startswith(row.outcome, "compiling: rejected")
                 # a time-out or crash may leave the worker or its CUDA context unusable
                 try rmprocs(w; waitfor = 30) catch end
