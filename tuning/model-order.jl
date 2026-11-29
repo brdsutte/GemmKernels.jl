@@ -322,11 +322,6 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
             pad_extents(p.extents, p.modes, edge == "partial" ? (M = 1, N = 1, K = BK) : (M = BM, N = BN, K = BK))
         end
         structure_valid(s, p, gpu, padded) || continue
-        # the extra check (the tuner's pre-check) does not depend on the layout or the swizzle,
-        # so one configuration per structure tells
-        valid === nothing ||
-            valid(to_config(p, Candidate(s, false, false, false, perms_M[1], perms_N[1], perms_K[1], swizzles[1]))) ||
-            continue
 
         # the layouts: estimate each, keep the best few
         best = Tuple{Float64, Tuple}[]
@@ -340,10 +335,18 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
         isempty(best) && continue
         sort!(best; by = first)
 
-        for (t, (a_col, b_col, d_col, pM, pN, pK)) in Iterators.take(best, layouts_per_structure),
-            sw in swizzles
-
-            push!(candidates, (t * swizzle_factor(sw), Candidate(s, a_col, b_col, d_col, pM, pN, pK, sw)))
+        # the best few layouts that pass the extra check (the tuner's pre-check, which does not
+        # depend on the swizzle, so one swizzle per layout tells)
+        kept = 0
+        for (t, (a_col, b_col, d_col, pM, pN, pK)) in best
+            kept == layouts_per_structure && break
+            valid === nothing ||
+                valid(to_config(p, Candidate(s, a_col, b_col, d_col, pM, pN, pK, swizzles[1]))) ||
+                continue
+            kept += 1
+            for sw in swizzles
+                push!(candidates, (t * swizzle_factor(sw), Candidate(s, a_col, b_col, d_col, pM, pN, pK, sw)))
+            end
         end
     end
 

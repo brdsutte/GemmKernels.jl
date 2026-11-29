@@ -336,11 +336,38 @@ function precheck_config(config; max_shmem)
         padded = Configs.pad_extents(config.extents, modes, multiples)
         any(m -> prod(padded[m]) > typemax(Int32), modes) && return rejected
     end
-    # plan_matmul: shared memory. A and B are Float16 (padding only adds), D is Float32.
+    # plan_matmul: shared memory. A and B are Float16, D is Float32. The shared layouts of A
+    # and B are padded by 8 elements along their contiguous dimension (M or K for A, K or N for
+    # B, as the tensor is column- or row-major); without the layout, a lower bound. (With the
+    # padding, this caught all 3,700 configurations rejected for their shared memory on a
+    # compilation worker in the 28 November sweep, and none of the 42,140 that compiled.)
     stages = kernel_str == "pipelined_ng" ? 2 :
              startswith(kernel_str, "pipelined_async_") ? async_stages(kernel_str) : 1
-    shmem_lower_bound = max(4 * BLOCK_M * BLOCK_N, stages * 2 * (BLOCK_M * BLOCK_K + BLOCK_K * BLOCK_N))
-    shmem_lower_bound > max_shmem && return rejected
+    pad_a, pad_b = 0, 0
+    if hasproperty(config, :is_A_col_major) && hasproperty(config, :is_B_col_major)
+        pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
+        pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
+    end
+    shmem = max(4 * BLOCK_M * BLOCK_N,
+                stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
+    shmem > max_shmem && return rejected
+
+    # plan_matmul: the async kernels copy A or B (at least one) with cp.async, which needs a
+    # non-strided GETT layout (the vectorised dimension starts with the tensor's stride-1 mode)
+    # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
+    # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
+    if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
+        p = ModelOrder.Problem(config.name, collect(config.extents))
+        _, A, B = p.modes
+        nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
+        dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :
+                                        ModelOrder.positions(A, collect(config.PERM_K))
+        dimsB = config.is_B_col_major ? ModelOrder.positions(B, collect(config.PERM_K)) :
+                                        ModelOrder.positions(B, collect(config.PERM_N))
+        async_a = dimsA[1] == 1 && nA in (2, 4, 8)
+        async_b = dimsB[1] == 1 && nB in (2, 4, 8)
+        (async_a || async_b) || return rejected
+    end
 
     # more accumulator fragments per warp than MAX_TUPLE_SPLAT do not compile
     (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > MAX_TUPLE_SPLAT && return "compilation_error"
