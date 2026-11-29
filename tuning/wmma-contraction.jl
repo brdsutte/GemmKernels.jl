@@ -94,6 +94,20 @@ async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 # support it; precheck_config rejects the other combinations without a worker.
 const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), ','))
 
+# GPU memory a configuration allocates on top of the problem's tensors (tune.jl adds it to the
+# measurement worker's memory limit): the split-K workspace, one partial tile per part and
+# output tile, in the accumulator type (Float32), for the largest padding (as sizeof(problem))
+# and the most parts; plus the counters, one Int32 per output tile of the smallest tile shape.
+function extra_gpu_memory(problem)
+    parts = maximum(split_k_values(problem))
+    parts == 1 && return 0
+    D, A, B = problem.modes
+    padded = Configs.pad_extents(problem.extents, problem.modes)
+    M = prod(padded[m] for m in intersect(D, A); init = 1)
+    N = prod(padded[n] for n in intersect(D, B); init = 1)
+    return parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
+end
+
 function split_k_values(problem)
     D, A, B = problem.modes
     extent(modes) = prod(problem.extents[m] for m in modes; init = 1)

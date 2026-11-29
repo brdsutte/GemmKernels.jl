@@ -98,8 +98,10 @@ end
 # - "profiler" (the default, as before): one measurement with the profiler; slower than 3x the
 #   baseline (cuTENSOR) -> "slow", otherwise measured in full.
 # - "events": two measurements with CUDA events, which cost far less than starting the
-#   profiler; the faster one decides. A configuration slower than 3x the baseline, or than
-#   FILTER_FACTOR x the best time found so far for the problem, is "slow" (with its event time);
+#   profiler; the faster one decides. A configuration slower than 3x the baseline, or whose
+#   event time exceeds FILTER_FACTOR x the event time of the best configuration found so far
+#   in this run (event times include launch overheads, so they are compared with event times),
+#   is "slow" (with its event time);
 #   only the others are measured in full with the profiler, as before, and verified. Their final
 #   times come from the profiler only, as with "profiler". The measurement worker's log
 #   (tuning.log.<id>.measurement) records both times of every fully measured configuration
@@ -349,12 +351,12 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             # determine the cause of the error
             if isa(err, GemmKernels.ConfigError)
                 @warn "Configuration is invalid\n$log"
-                return "config_error_during_measure", Float64[], nothing, ()
+                return "config_error_during_measure", Float64[], nothing, (), nothing
             end
 
             log *= sprint(Base.show_backtrace, catch_backtrace())
             @error "Unknown error\n$log"
-            return "unknown_error_during_measure", Float64[], nothing, ()
+            return "unknown_error_during_measure", Float64[], nothing, (), nothing
         end
 
         # compile every other GPU kernel this function launches *before* the first
@@ -390,7 +392,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
     if filter == "events"
         if event_time > max_time
             @info "Configuration is too slow: $(prettytime(event_time)) (events) > $(prettytime(max_time))"
-            return "slow", [event_time], slow_result(), (; filtering)
+            return "slow", [event_time], slow_result(), (; filtering), event_time
         end
     else
         measuring = @elapsed begin
@@ -402,7 +404,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             @info "Configuration is too slow"
             event_time === nothing ||
                 @info "Filter check: events $(event_time) s, profiler $(cur_time) s, ratio $(event_time / cur_time) (slow, one profiler measurement)"
-            return "slow", measurements, slow_result(), (; filtering, measuring)
+            return "slow", measurements, slow_result(), (; filtering, measuring), event_time
         end
     end
 
@@ -439,7 +441,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # the evidence that the events filter is safe: events vs profiler, per configuration
         @info "Filter check: events $(event_time) s, profiler $(minimum(measurements)) s, ratio $(event_time / minimum(measurements))"
     end
-    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying)
+    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying), event_time
 end
 
 function get_MNK(extents, modes)
@@ -894,6 +896,10 @@ function main()
 
         # See if there's anything we need to do
         best_time = minimum(filter(:status => ==("success"), configs, view=true).time; init=Inf)
+        # for the events filter (GK_FILTER=events): the event time of the best configuration
+        # measured in this run, and that configuration's (profiler) time
+        best_event_time = Ref(Inf)
+        best_event_config_time = Ref(Inf)
         target_time = baseline_performances[problem]
         println(" - target time: $(prettytime(target_time))")
         if best_time != Inf
@@ -919,6 +925,10 @@ function main()
             # Spawn measurement workers
             measurement_workers, add_measurement_worker = let
                 gpu_mem_target = sizeof(problem) + 32*2^20      # allow minimal unaccounted allocations
+                # plus what the configurations allocate themselves: the split-K workspace (its
+                # absence made all split-K 8/16 configurations with wide tiles of TC19 run out of
+                # memory in the 28 November sweep)
+                gpu_mem_target += extra_gpu_memory(problem)
                 gpu_mem_limit = gpu_mem_target + 1000*2^20      # size of (reasonable) CUDA context
                 cpu_mem_target = 3*sizeof(problem)              # 2 for the data, 1 for the comparison
                 cpu_mem_limit = 3*sizeof(problem) + 1500*2^20   # headroom for CUPTI
@@ -1163,8 +1173,13 @@ function main()
 
                                 # measure
                                 max_time = 3 * target_time
-                                FILTER == "events" && (max_time = min(max_time, FILTER_FACTOR * best_time))
-                                measuring, (status, measurements, result, times) = @something(
+                                # with the events filter, compare event times with event times: the
+                                # event time of the best configuration so far (event times include
+                                # launch overheads the profiler does not: up to 1.85x the profiler's
+                                # time for kernels under 50 us in the 28 November sweep, but within
+                                # 1.3x of each other for configurations within 10% of the best)
+                                FILTER == "events" && (max_time = min(max_time, FILTER_FACTOR * best_event_time[]))
+                                measuring, (status, measurements, result, times, event_time) = @something(
                                     remotecall_until(measure_config, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all"),
                                     error("Time-out measuring configuration")
                                 )
@@ -1195,6 +1210,11 @@ function main()
                                 end
 
                                 config.status = status
+                                # the event time of the best configuration so far (see GK_FILTER)
+                                if status == "success" && event_time !== nothing && config.time < best_event_config_time[]
+                                    best_event_config_time[] = config.time
+                                    best_event_time[] = event_time
+                                end
                             catch err
                                 config.status = "crashed_during_measure"
                                 log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
