@@ -153,6 +153,20 @@ given number of them, relative to the sweep's best; geometric mean over the TCs)
 | revision 1 | 1.175 | 1.146 | 1.122 | 1.091 | 1.051 | 52 |
 | revision 2 | 1.099 | 1.071 | 1.062 | 1.051 | 1.030 | 8 |
 
+The held-out TCs (1-8, 15-18, 31-48), replayed once against the same sweep after revision 2
+was frozen:
+
+| Order | after 10 | after 25 | after 50 | after 100 | after 200 | first within 10% |
+|---|---|---|---|---|---|---|
+| random | 2.356 | 1.607 | 1.345 | 1.189 | 1.092 | 148 |
+| revision 1 | 1.656 | 1.362 | 1.230 | 1.132 | 1.063 | 57 |
+| revision 2 | 1.609 | 1.303 | 1.193 | 1.098 | 1.047 | 35 |
+
+After 50 configurations, revision 2 is better than revision 1 on 11 held-out TCs, worse on 7
+(most on TC46, 37, 38 and 41) and equal on 12 (mostly 6-mode TCs whose sample contains none of
+either order's configurations); 33 of the 95 configurations within 10% of their TC's best are
+in its order, against 17.
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada
