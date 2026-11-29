@@ -268,10 +268,32 @@ end
 const prepared_state = Ref{Any}(nothing)
 cached_data = nothing
 
+# whether two problems are the same contraction (a problem arrives as a copy with every remote
+# call, so === does not tell)
+same_problem(a, b) = typeof(a) == typeof(b) &&
+                     all(getfield(a, f) == getfield(b, f) for f in fieldnames(typeof(a)))
+
+# the reference result the measurement worker verifies against, read once per problem from the
+# file phase 1 wrote, so that results and references no longer travel between processes
+const reference_cache = Ref{Any}((nothing, nothing))
+function load_reference(path)
+    reference_cache[][1] == path || (reference_cache[] = (path, deserialize(path)))
+    return reference_cache[][2]
+end
+
 # allocate data and compile kernels
 function prepare_config(problem, config, fake=false)
     @info "Preparing $(repr_row(config))"
     state = prepared_state[]
+
+    # the measurement worker now serves several problems in turn: free the previous problem's
+    # data when the problem changes
+    if state !== nothing && hasproperty(state, :problem) && !same_problem(state.problem, problem)
+        foreach(CUDA.unsafe_free!, state.data)
+        prepared_state[] = state = nothing
+        GC.gc(true)
+        CUDA.reclaim()
+    end
 
     # (re)allocate data
     data = if state === nothing
@@ -300,14 +322,14 @@ function prepare_config(problem, config, fake=false)
     else
         state.data
     end
-    prepared_state[] = (; data)
+    prepared_state[] = (; problem, data)
 
     # compile and warm-up
     params = create_params(config)
     try
         args = prepare(problem, data...; params...)
 
-        prepared_state[] = (; data, params, args)
+        prepared_state[] = (; problem, data, params, args)
     catch err
         log = sprint(Base.showerror, err)
 
@@ -342,17 +364,23 @@ function kill_children(worker)
 end
 
 # take time measurements
-function measure_config(problem, config, max_time, filter = "profiler", verify_all = false)
+function measure_config(problem, config, max_time, filter = "profiler", verify_all = false,
+                        reference_path = nothing)
     @info "Measuring $(repr_row(config))"
     state = prepared_state[]
     @assert state !== nothing
     (; data, args, params) = state
 
+    # With a reference (reference_path), results are verified here and only the verdict is
+    # returned (true or false, in place of the result).
+    verify_here(result) = reference_path === nothing ? result :
+                          verify(problem, load_reference(reference_path), result)
+
     # a result to verify, for a configuration found slow (GK_VERIFY=all)
     function slow_result()
         verify_all || return nothing
         CUDA.@sync initialize_data(problem, data...; params...)
-        adapt(Array, execute(problem, data...; args...))
+        verify_here(adapt(Array, execute(problem, data...; args...)))
     end
 
     # warm-up
@@ -461,12 +489,13 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         end
     end
 
+    verifying = @elapsed result = verify_here(result)
     @info "Measured $(prettytime(minimum(measurements))) in $(length(measurements)) measurements"
     if event_time !== nothing
         # the evidence that the events filter is safe: events vs profiler, per configuration
         @info "Filter check: events $(event_time) s, profiler $(minimum(measurements)) s, ratio $(event_time / minimum(measurements))"
     end
-    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying), event_time
+    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying, verifying), event_time
 end
 
 function get_MNK(extents, modes)
@@ -902,6 +931,13 @@ function main()
 
     @info "Starting phase 2: Sweep parameters..."
 
+    # One measurement worker serves all problems (until it crashes), sized for the largest:
+    # starting a new one for every problem, at the same time as 64 compilation workers, took
+    # about 140 s per problem in the 28 November sweep.
+    measurement_gpu_mem_target = maximum(p -> sizeof(p) + extra_gpu_memory(p), problems) + 32*2^20
+    measurement_cpu_mem_target = 3*maximum(sizeof, problems)
+    measurement_worker = Ref{Any}(nothing)
+
     for (problem_idx, problem) in enumerate(problems)
         println("\nProcessing $problem [$problem_idx/$(length(problems))]...")
         configs = select_configs(all_configs, problem)
@@ -949,21 +985,43 @@ function main()
 
             # Spawn measurement workers
             measurement_workers, add_measurement_worker = let
-                gpu_mem_target = sizeof(problem) + 32*2^20      # allow minimal unaccounted allocations
-                # plus what the configurations allocate themselves: the split-K workspace (its
-                # absence made all split-K 8/16 configurations with wide tiles of TC19 run out of
-                # memory in the 28 November sweep)
-                gpu_mem_target += extra_gpu_memory(problem)
+                # the problem's tensors plus what the configurations allocate themselves (the
+                # split-K workspace: its absence made all split-K 8/16 configurations with wide
+                # tiles of TC19 run out of memory in the 28 November sweep), for the largest
+                # problem, as the worker serves all of them; plus minimal unaccounted allocations
+                gpu_mem_target = measurement_gpu_mem_target
                 gpu_mem_limit = gpu_mem_target + 1000*2^20      # size of (reasonable) CUDA context
-                cpu_mem_target = 3*sizeof(problem)              # 2 for the data, 1 for the comparison
-                cpu_mem_limit = 3*sizeof(problem) + 1500*2^20   # headroom for CUPTI
+                cpu_mem_target = measurement_cpu_mem_target     # 2 for the data, 1 for the comparison
+                cpu_mem_limit = cpu_mem_target + 1500*2^20      # headroom for CUPTI
                 problem_cpu_memory_available -= cpu_mem_limit
                 problem_gpu_memory_available -= gpu_mem_limit
 
                 1, (X) -> begin
-                    num_measurement_workers_started += X
-                    addworkers(X; gpu_mem_target, cpu_mem_target, tag="measurement")
+                    # reuse the measurement worker of the previous problem, if it is still alive
+                    if X == 1 && measurement_worker[] !== nothing && measurement_worker[] in workers()
+                        [measurement_worker[]]
+                    else
+                        num_measurement_workers_started += X
+                        new = addworkers(X; gpu_mem_target, cpu_mem_target, tag="measurement")
+                        measurement_worker[] = first(new)
+                        new
+                    end
                 end
+            end
+
+            # start (or keep) the measurement worker before the compilation workers start
+            # competing for the CPU
+            initial_measurement_worker = nothing
+            if measurement_worker[] === nothing || !(measurement_worker[] in workers())
+                try
+                    startup = @elapsed initial_measurement_worker = add_measurement_worker(1)[1]
+                    println(" - started the measurement worker in $(prettytime(startup))")
+                catch err
+                    @error "Failed to add measurement worker: $(sprint(Base.showerror, err))"
+                end
+            else
+                initial_measurement_worker = measurement_worker[]
+                println(" - reusing the measurement worker")
             end
 
             # Spawn compilation workers
@@ -1151,7 +1209,7 @@ function main()
 
                 for _ in 1:measurement_workers
                     errormonitor(@async begin
-                        worker = nothing
+                        worker = initial_measurement_worker
                         while isopen(promising_jobs)
                             # keep track of the time spend on the master, and on the workers
                             master_t0 = time()
@@ -1206,7 +1264,8 @@ function main()
                                 # 1.3x of each other for configurations within 10% of the best)
                                 FILTER == "events" && (max_time = min(max_time, FILTER_FACTOR * best_event_time[]))
                                 measuring, (status, measurements, result, times, event_time) = @something(
-                                    remotecall_until(measure_config, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all"),
+                                    remotecall_until(measure_config, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all",
+                                                     reference_results[problem]),
                                     error("Time-out measuring configuration")
                                 )
                                 worker_elapsed += measuring
@@ -1222,12 +1281,18 @@ function main()
                                     continue
                                 end
 
-                                # verify results (with GK_VERIFY=all also of slow configurations)
-                                verifying, verified = @something(
-                                    remotecall_until(verify, worker, problem, reference_result, result),
-                                    error("Time-out verifying results")
-                                )
-                                worker_elapsed += note_time(measurement_times_worker, :verifying, verifying)
+                                # verify results (with GK_VERIFY=all also of slow configurations): the
+                                # measurement worker verified them itself and returned the verdict
+                                verified = if result isa Bool
+                                    result
+                                else
+                                    verifying, v = @something(
+                                        remotecall_until(verify, worker, problem, reference_result, result),
+                                        error("Time-out verifying results")
+                                    )
+                                    worker_elapsed += note_time(measurement_times_worker, :verifying, verifying)
+                                    v
+                                end
                                 wait_t1 = time(); note_time(measurement_times_master, :wait_for_worker_verify, wait_t1 - wait_t0); wait_t0 = wait_t1
                                 if !verified
                                     @warn "Configuration produced invalid result: $(repr_row(config))"
@@ -1473,9 +1538,10 @@ function main()
             checkpoint()
         end
 
-        # Remove workers
+        # Remove workers, except the measurement worker, which serves the next problem too
         if workers() != [myid()]
             for worker in workers()
+                worker == measurement_worker[] && continue
                 try
                     rmprocs(worker; waitfor=30)
                 catch err
@@ -1483,6 +1549,15 @@ function main()
                     @error "Failed to stop worker $worker\n$log"
                 end
             end
+        end
+    end
+
+    # the measurement worker outlived its problems: remove it now
+    if measurement_worker[] !== nothing && measurement_worker[] in workers()
+        try
+            rmprocs(measurement_worker[]; waitfor=30)
+        catch err
+            @error "Failed to stop the measurement worker: $(sprint(Base.showerror, err))"
         end
     end
 
