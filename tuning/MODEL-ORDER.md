@@ -167,6 +167,17 @@ After 50 configurations, revision 2 is better than revision 1 on 11 held-out TCs
 either order's configurations); 33 of the 95 configurations within 10% of their TC's best are
 in its order, against 17.
 
+GPU comparison (29-30 November, `compare-orders.sh`, events filter, the eight held-out TCs of
+the first comparison, 2 repetitions with seeds 1 and 2, 20 minutes per TC and order): on 7
+TCs (1, 5, 16, 18, 33, 41, 47) all 14 runs of revision 2 came within 5% of the best of all
+runs (median 78 s), against 4 of the 14 random runs; without TC8 the geometric mean of each
+run's best relative to the best of all runs is 1.039 against 1.204 after 2 minutes and 1.005
+against 1.078 after 20. On TC8 (memory-bound, N = 24, K = 32) revision 2 ended at 2.7-2.8 times
+the best (revision 1: 1.79), random within 1.09: all of TC8's good configurations store D
+column-major with layouts the model ranks 6th-30th in their structure, so the order (4 layouts
+per structure) leaves them out. Next: a better estimate of strided copies (revision 3), to be
+justified on non-held-out TCs first.
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada
