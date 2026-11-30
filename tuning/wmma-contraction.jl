@@ -487,21 +487,13 @@ end
 
 ## output
 
-# Plots the best configuration of every problem relative to cuTENSOR: once against cuTENSOR with
-# its GETT algorithm forced (baseline_times; <device>.pdf, as in the paper) and once against
-# cuTENSOR with its own choice of algorithm (baseline_own_times; <device>-cutensor-own.pdf), and
-# writes both times per problem to <device>.csv.
+# Plots the best configuration of every problem relative to cuTENSOR with its GETT algorithm
+# forced (baseline_times = 100%, as in the paper): the bars. If best_configs has the times of
+# cuTENSOR with its own choice of algorithm (baseline_own_times), they are drawn relative to the
+# same 100% as blue markers, so that higher is faster for both: a marker above a bar means that
+# cuTENSOR's own choice beats our best configuration. Also writes both times per problem to
+# <device>.csv.
 function plot_best_configs(all_configs, best_configs)
-    plot_best_configs(all_configs, best_configs, :baseline_times, "cuTENSOR, GETT forced", "")
-    if hasproperty(best_configs, :baseline_own_times)
-        plot_best_configs(all_configs, best_configs, :baseline_own_times, "cuTENSOR, own choice", "-cutensor-own")
-    else
-        @warn "best-configs.bin has no times for cuTENSOR with its own choice of algorithm; remove it to benchmark again"
-    end
-    write_best_configs_csv(best_configs, joinpath(@__DIR__, "$(name(device())).csv"))
-end
-
-function plot_best_configs(all_configs, best_configs, baseline, baseline_label, suffix)
     markershapes = Dict(
         "NN" => :circle,
         "NT" => :dtriangle,
@@ -511,7 +503,10 @@ function plot_best_configs(all_configs, best_configs, baseline, baseline_label, 
 
     p = plot()
     plot!(guidefontsize=8)
-    ylabel!("Performance relative to $baseline_label [%]")
+    ylabel!("Performance relative to cuTENSOR (GETT) [%]")
+    own = hasproperty(best_configs, :baseline_own_times)
+    own || @warn "best-configs.bin has no times for cuTENSOR with its own choice of algorithm; remove it to benchmark again"
+    own_ratios = Float64[]   # cuTENSOR's own choice, relative to cuTENSOR with GETT forced
 
     problems = generate_problems()
     idx = 1:length(problems)
@@ -528,8 +523,8 @@ function plot_best_configs(all_configs, best_configs, baseline, baseline_label, 
         push!(labels, "$name_idx")   # the TC's number, also when GK_PROBLEMS selects a subset
 
         best_config = select_configs(best_configs, problem)
-        # (a baseline that failed to run has infinite times: leave its bar out)
-        if isempty(best_config) || !isfinite(minimum(best_config[1, baseline]))
+        if isempty(best_config)
+            push!(own_ratios, NaN)
             push!(coverage, 0)
             push!(ratios, 0)
             push!(ratios_lo, 0)
@@ -539,9 +534,12 @@ function plot_best_configs(all_configs, best_configs, baseline, baseline_label, 
         best_config = best_config[1, :]
         configs = select_configs(all_configs, problem)
 
-        push!(ratios, 100 * perf_ratio(best_config.gemmkernels_times, best_config[baseline]))
-        push!(ratios_lo, 100 * perf_ratio_lo(best_config.gemmkernels_times, best_config[baseline]))
-        push!(ratios_hi, 100 * perf_ratio_hi(best_config.gemmkernels_times, best_config[baseline]))
+        push!(ratios, 100 * perf_ratio(best_config.gemmkernels_times, best_config.baseline_times))
+        push!(ratios_lo, 100 * perf_ratio_lo(best_config.gemmkernels_times, best_config.baseline_times))
+        push!(ratios_hi, 100 * perf_ratio_hi(best_config.gemmkernels_times, best_config.baseline_times))
+        # (NaN, i.e. no marker, if cuTENSOR's own choice failed to run: its times are infinite)
+        own_ratio = own ? 100 * perf_ratio(best_config.baseline_own_times, best_config.baseline_times) : NaN
+        push!(own_ratios, isfinite(own_ratio) && own_ratio > 0 ? own_ratio : NaN)
         push!(coverage, 100 * size(configs, 1) / length(config_iterator(problem)))
     end
 
@@ -560,11 +558,15 @@ function plot_best_configs(all_configs, best_configs, baseline, baseline_label, 
 
     mean_speedup = geomean(filter(>=(1e-6), ratios))
     mean_speedup_combine = geomean(max.(ratios, 100))
+    own_valid = filter(!isnan, own_ratios)
+    mean_own = isempty(own_valid) ? NaN : geomean(own_valid)
+    ymax = max(mean_speedup + 10, mean_speedup_combine + 10, 150,
+               isempty(own_valid) ? 0 : maximum(own_valid) + 10)
 
     bar!(p, idx, legend=false,
          xticks=(idx, labels), xrotation=90, xtickfont=font(5),
          ratios, err=(ratios .- ratios_lo, ratios_hi .- ratios),
-         color=colors, ylims=(0, max(mean_speedup + 10, mean_speedup_combine + 10, 150)),
+         color=colors, ylims=(0, ymax),
         #  series_annotations=text.(annotations, :top, 6, rotation = 90),
          # xxx: work around title getting cut off
          left_margin=1Plots.cm, bottom_margin=1Plots.cm)
@@ -589,12 +591,23 @@ function plot_best_configs(all_configs, best_configs, baseline, baseline_label, 
     hline!([mean_speedup_combine], color=:red, linestyle=:dash)
     annotate!(p, 9, mean_speedup_combine + text_margin, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
 
+    # cuTENSOR with its own choice of algorithm, relative to the same 100%, and its geometric mean
+    if !isempty(own_valid)
+        scatter!(p, idx, own_ratios, marker=:diamond, markersize=2.5, markerstrokewidth=0, color=:blue)
+        hline!([mean_own], color=:blue, linestyle=:dot)
+        annotate!(p, max(1, length(idx) ÷ 2), mean_own + text_margin, text("cuTENSOR, own choice (diamonds), GM: $(round(Int, mean_own))%", 7, rotation=0, :left, :bottom, color=:blue))
+    end
+
     plot!(size=(600, 325)) # default (600, 400)
-    savefig(p, joinpath(@__DIR__, "$(name(device()))$suffix.pdf"))
+    savefig(p, joinpath(@__DIR__, "$(name(device())).pdf"))
+
+    write_best_configs_csv(best_configs, joinpath(@__DIR__, "$(name(device())).csv"))
 end
 
 # One line per problem: our best time and both cuTENSOR times (minimum over the samples, in µs),
-# and our performance relative to each. (The kernels cuTENSOR ran are in baseline-data.bin.)
+# our performance relative to each (pct_of_cutensor_gett is the plot's bar), and cuTENSOR's own
+# choice relative to GETT forced (the plot's marker). Higher is faster throughout. (The kernels
+# cuTENSOR ran are in baseline-data.bin.)
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
@@ -603,7 +616,8 @@ function write_best_configs_csv(best_configs, path)
     own = hasproperty(best_configs, :baseline_own_times)
     open(path, "w") do io
         println(io, join(["tc", "name", "ours_us", "cutensor_gett_us", "cutensor_own_us",
-                          "pct_of_cutensor_gett", "pct_of_cutensor_own", string.(cols)...], ","))
+                          "pct_of_cutensor_gett", "pct_of_cutensor_own", "cutensor_own_pct_of_gett",
+                          string.(cols)...], ","))
         for problem in generate_problems()
             i = findfirst(el -> el["parseableName"] == problem.name, jsonData)
             rows = select_configs(best_configs, problem)
@@ -611,8 +625,9 @@ function write_best_configs_csv(best_configs, path)
             r = rows[1, :]
             own_us = own ? us(r.baseline_own_times) : NaN
             own_pct = own ? pct(r.gemmkernels_times, r.baseline_own_times) : NaN
+            own_gett_pct = own ? pct(r.baseline_own_times, r.baseline_times) : NaN
             println(io, join(Any[i, problem.name, us(r.gemmkernels_times), us(r.baseline_times), own_us,
-                                 pct(r.gemmkernels_times, r.baseline_times), own_pct,
+                                 pct(r.gemmkernels_times, r.baseline_times), own_pct, own_gett_pct,
                                  (r[c] for c in cols)...], ","))
         end
     end
