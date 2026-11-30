@@ -123,6 +123,45 @@ function copy_efficiency(dims, ext, unpadded_ext, n, wv, partial::Bool; elsize =
     (min(eff, 1.0), true)
 end
 
+# Revision 3: a strided copy (the copied dimension's first mode is not the tensor's stride-1
+# mode) loads or stores element by element, so its cost depends on how many 32-byte sectors
+# the warp's copy tile touches: none of its elements may share a sector, or the following
+# modes of the copied dimension, or the other dimension, may bring memory-adjacent elements
+# together (as for TCCG TC8's D, column-major with M ordered [5, 1, 3, 4]). Revision 1 rated
+# every strided copy 1/4. Now the rating is 1/8 times the sector efficiency (the bytes used /
+# the bytes of the sectors touched) relative to the worst case of one element per sector,
+# capped at revision 1's 1/4: strided copies never look better than before (on the TCs that
+# were not held out, they are slower than estimated), but the model can now tell them apart.
+# Chosen with a layout study (tuning/layout-study.jl): on 16 good structures of TCs 9, 10, 11,
+# 19, 27 and 28 the best 4 layouts by estimate still include the fastest; on 3 of TC8 they now
+# do (before: 3.9-4.1 times slower than the fastest).
+const STRIDED_BASE = 0.125
+const STRIDED_CAP = 0.25
+const SECTOR_CACHE = Dict{Any, Float64}()
+function sector_efficiency(vec_dims, other_dims, ext, wv, wo; elsize = 2)
+    get!(SECTOR_CACHE, (vec_dims, other_dims, Tuple(ext), wv, wo)) do
+        function offsets(dims, count)
+            strides = [prod(@view ext[1:q-1]; init = 1) for q in dims]
+            exts = [ext[q] for q in dims]
+            out = Vector{Int}(undef, count)
+            for v in 0:count-1
+                off, rest = 0, v
+                for (e, st) in zip(exts, strides)
+                    off += (rest % e) * st
+                    rest ÷= e
+                end
+                out[v+1] = off
+            end
+            out
+        end
+        ov, oo = offsets(vec_dims, wv), offsets(other_dims, wo)
+        sectors = Set{Int}(((a + b) * elsize) ÷ 32 for a in ov for b in oo)
+        wv * wo * elsize / (32 * length(sectors))
+    end
+end
+strided_efficiency(vec_dims, other_dims, ext, wv, wo) =
+    min(STRIDED_CAP, STRIDED_BASE * sector_efficiency(vec_dims, other_dims, ext, wv, wo) / (2 / 32))
+
 # adjacent_elements(num, (d1, d2), col_major): the elements along d1 and d2
 adjacent(num, d1, d2, col_major) = col_major ? (min(num, d1), num ÷ min(num, d1)) :
                                                (num ÷ min(num, d2), min(num, d2))
@@ -143,9 +182,9 @@ barriers(k) = k == "singlestage" ? 2 : k == "pipelined" ? 3 : k == "pipelined_ng
 const GLOBAL_LATENCY = 600.0    # cycles, an L2 hit
 const BARRIER_CYCLES = 40.0
 
-# The model's revision (see MODEL-ORDER.md): 2 (the default) or 1 (GK_MODEL_REVISION=1).
-const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "2"))
-REVISION in (1, 2) || error("GK_MODEL_REVISION must be 1 or 2, not $REVISION")
+# The model's revision (see MODEL-ORDER.md): 3 (the default), 2 or 1 (GK_MODEL_REVISION).
+const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "3"))
+REVISION in (1, 2, 3) || error("GK_MODEL_REVISION must be 1, 2 or 3, not $REVISION")
 
 # Revision 2: factors calibrated on the TCs that were not held out (9-14, 19-30; 8,936
 # configurations timed in the 28 November 2026 sweep, robust regression of log(measured /
@@ -156,6 +195,12 @@ const KERNEL_FACTOR_REV2 = Dict("singlestage" => 1.0, "pipelined" => 1.938, "pip
                                 "pipelined_async_db_2" => 2.370, "pipelined_async_db_3" => 2.370, "pipelined_async_db_4" => 2.370)
 const PARTIAL_FACTOR_REV2 = 0.868
 kernel_factor(k) = REVISION == 1 ? 1.0 : KERNEL_FACTOR_REV2[k]
+
+# Revision 3: the estimate of registers per thread no longer rejects a structure (it rejected
+# TCCG TC28's two fastest structures, with 4 x 8 warps, which run fine); a structure over it
+# is estimated as if one block fits per SM, and 20% slower.
+const SOFT_REGISTER_FACTOR = 1.2
+register_soft(s, gpu) = registers(s) > 255 || registers(s) * 32 * s.WM * s.WN > gpu.regs_per_sm
 partial_factor(edge) = REVISION == 1 || edge != "partial" ? 1.0 : PARTIAL_FACTOR_REV2
 indexing_overhead(indexing) = REVISION == 1 && indexing == "default" ? 1.10 : 1.0
 
@@ -187,8 +232,10 @@ function structure_valid(s::Structure, p::Problem, gpu::GPUInfo, padded)
     s.indexing == "lean32" && any(m -> prod(padded[m]) > typemax(Int32), p.modes) && return false
     shared_bytes(s) > gpu.smem_per_block && return false
     (wm ÷ s.OPM) * (wn ÷ s.OPN) > gpu.max_tuple_splat && return false
-    registers(s) > 255 && return false
-    registers(s) * 32 * warps > gpu.regs_per_sm && return false
+    if REVISION < 3
+        registers(s) > 255 && return false
+        registers(s) * 32 * warps > gpu.regs_per_sm && return false
+    end
     true
 end
 
@@ -213,7 +260,8 @@ end
 function resident_blocks(s::Structure, gpu::GPUInfo)
     threads = 32 * s.WM * s.WN
     by_smem = gpu.smem_per_sm ÷ (shared_bytes(s) + 1024)
-    by_regs = gpu.regs_per_sm ÷ (registers(s) * threads)
+    by_regs = REVISION < 3 ? gpu.regs_per_sm ÷ (registers(s) * threads) :
+                             max(1, gpu.regs_per_sm ÷ (min(registers(s), 255) * threads))
     by_threads = gpu.max_threads_per_sm ÷ threads
     max(0, min(by_smem, by_regs, by_threads, gpu.max_blocks_per_sm))
 end
@@ -248,6 +296,7 @@ function estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, effA, effB, ef
 
     hiding = min(1.0, r_eff * warps / needed_warps(s.kernel))
     overhead = indexing_overhead(s.indexing) * kernel_factor(s.kernel) * partial_factor(s.edge)
+    REVISION >= 3 && register_soft(s, gpu) && (overhead *= SOFT_REGISTER_FACTOR)
     per_sm * block / hiding * overhead
 end
 
@@ -274,6 +323,15 @@ function layout_estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, a_col, 
     effD, okD = d_col ? copy_efficiency(positions(D, pM), padded, p.extents, tD[1], wD[1], partial) :
                         copy_efficiency(positions(D, pN), padded, p.extents, tD[2], wD[2], partial)
     okD || return Inf
+    # revision 3: strided copies rated by the 32-byte sectors a warp's copy tile touches
+    if REVISION >= 3
+        vA, oA = a_col ? (positions(A, pM), positions(A, pK)) : (positions(A, pK), positions(A, pM))
+        vB, oB = b_col ? (positions(B, pK), positions(B, pN)) : (positions(B, pN), positions(B, pK))
+        vD, oD = d_col ? (positions(D, pM), positions(D, pN)) : (positions(D, pN), positions(D, pM))
+        vA[1] != 1 && (effA = strided_efficiency(vA, oA, padded, a_col ? wA[1] : wA[2], a_col ? wA[2] : wA[1]))
+        vB[1] != 1 && (effB = strided_efficiency(vB, oB, padded, b_col ? wB[1] : wB[2], b_col ? wB[2] : wB[1]))
+        vD[1] != 1 && (effD = strided_efficiency(vD, oD, padded, d_col ? wD[1] : wD[2], d_col ? wD[2] : wD[1]))
+    end
     # partial edge tiles: M and N must be multiples of the copy tiles
     if partial
         (Mtot % tA[1] == 0 && Ntot % tB[2] == 0 && Mtot % tD[1] == 0 && Ntot % tD[2] == 0) || return Inf

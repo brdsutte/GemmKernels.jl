@@ -17,12 +17,16 @@ def problem(tc):
     e = SUITE[tc - 1]
     return mo.Problem(e['parseableName'], e['extents'])
 
+STRIDED = {'flat': dict(strided='flat'),
+           'sectors': dict(strided='sectors', strided_eff=0.125, strided_cap=0.25)}
+
 def build_base(tc, strided='flat', gpu=mo.GPU()):
+    """strided: a key of STRIDED, the copy-efficiency model of strided copies"""
     path = os.path.join(CACHE, f'base-{strided}-tc{tc}.pkl')
     if os.path.exists(path):
         return pickle.load(open(path, 'rb'))
     p = problem(tc)
-    P = mo.replace(NEUTRAL, strided=strided)
+    P = mo.replace(NEUTRAL, **STRIDED[strided])
     perms = list(itertools.product(mo.permutations_of(p.Mmodes), mo.permutations_of(p.Nmodes), mo.permutations_of(p.Kmodes)))
     unpadded = math.prod(p.extents[m - 1] for m in p.Mmodes + p.Nmodes + p.Kmodes)
     base = []
@@ -188,3 +192,59 @@ def evaluate(tc, P, trials=50):
     in10 = sum(1 for k, t in sample if t <= 1.1 * best and k in rank_of)
     n10 = sum(1 for k, t in sample if t <= 1.1 * best)
     return dict(tc=tc, budgets=bud, first10=f10, n=len(sample), in_order=sum(k in rank_of for k, _ in sample), in10=in10, n10=n10)
+
+# ------------------------------------------------------------------------------------------
+# Revision 3 candidates: the random slots draw from the configurations the model does not
+# consider very poor (estimated within `k` times its best estimate), instead of from the whole
+# space; the order itself is unchanged.
+
+def replay_filtered(rank_of, sample, ests, emin, k=None, trials=50, every=10, seed=0):
+    """As replay, but the random slots (and the fallback) first draw from the sample's
+    configurations with estimate <= k * emin (all of them if k is None), then from the rest."""
+    best = min(t for _, t in sample)
+    rel = [t / best for _, t in sample]
+    seq_model = [i for _, i in sorted((rank_of[kk], i) for i, (kk, _) in enumerate(sample) if kk in rank_of)]
+    rng = random.Random(seed)
+    n = len(sample)
+    inside = [i for i in range(n) if k is None or ests[i] <= k * emin]
+    outside = [i for i in range(n) if not (k is None or ests[i] <= k * emin)]
+    acc = [0.0] * len(BUDGETS); first10 = 0.0
+    for _ in range(trials):
+        a = inside[:]; rng.shuffle(a); b = outside[:]; rng.shuffle(b)
+        perm = a + b
+        seen, mseq, mi, ri = set(), [], 0, 0
+        while len(mseq) < n:
+            if (len(mseq) + 1) % every == 0 or mi >= len(seq_model):
+                while perm[ri] in seen: ri += 1
+                i = perm[ri]
+            else:
+                i = seq_model[mi]; mi += 1
+                if i in seen: continue
+            seen.add(i); mseq.append(i)
+        cur = math.inf; bi = 0
+        for j, i in enumerate(mseq):
+            cur = min(cur, rel[i])
+            while bi < len(BUDGETS) and j + 1 == BUDGETS[bi]:
+                acc[bi] += cur; bi += 1
+        while bi < len(BUDGETS):
+            acc[bi] += cur; bi += 1
+        first10 += next(j + 1 for j, i in enumerate(mseq) if rel[i] <= 1.1)
+    return [x / trials for x in acc], first10 / trials
+
+def evaluate_filtered(tc, P, variants, sample=None, trials=50):
+    """variants: [(name, k, every)]; returns {name: (budgets, first10)} for one TC"""
+    import analyse as an
+    base = build_base(tc, P.strided)
+    o = order(base, P)
+    rank_of = {kk: i + 1 for i, (_, kk) in enumerate(o)}
+    p = problem(tc); gpu = mo.GPU()
+    rows = sample if sample is not None else an.timed(an.sweep_rows()[tc])
+    smp = [(an.key_of(r), r['time']) for r in rows]
+    ests = [mo.score(r, p, gpu, P) for r in rows]
+    emin = o[0][0] if o else min(ests)
+    out = {}
+    for name, k, every in variants:
+        out[name] = replay_filtered(rank_of, smp, ests, emin, k, trials, every)
+    out['random'] = replay(rank_of, smp, trials)[0]['random'], None
+    out['_share'] = {str(k): sum(1 for e in ests if e <= k * emin) / len(ests) for _, k, _ in variants if k}
+    return out

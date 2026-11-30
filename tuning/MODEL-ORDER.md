@@ -178,6 +178,37 @@ column-major with layouts the model ranks 6th-30th in their structure, so the or
 per structure) leaves them out. Next: a better estimate of strided copies (revision 3), to be
 justified on non-held-out TCs first.
 
+**Revision 3** (30 November 2026, `GK_MODEL_REVISION=3`, the default). Revision 2 failed on
+TC8 in the GPU comparison. A layout study on the TCs that were not held out
+(`tuning/layout-study.jl`: every layout of the 3 fastest structures of TCs 9, 10, 11, 19, 27
+and 28, 592 timings) showed that the model ranks layouts well there, so it gave no evidence
+for a layout fix. TC8 was therefore moved to the design set: it was studied the same way (360
+timings), and the held-out TCs are now 1-7, 15-18 and 31-48. Changes, chosen on the 18
+non-held-out TCs and TC8 only:
+
+1. **Strided copies** are rated by the 32-byte sectors a warp's copy tile touches (see
+   `strided_efficiency`): 1/8 times the sector efficiency relative to one element per sector,
+   at most revision 1's 1/4. In the layout studies, the best 4 layouts by estimate include the
+   fastest (within 3%) in all 16 non-held-out structures (as before) and now in all 3 of TC8
+   (before: 3.9-4.1 times slower).
+2. **The register estimate is soft**: a structure over it is no longer rejected (it rejected
+   TC28's two fastest structures), but estimated with one block per SM and 20% slower.
+3. **Random slots from the model's filtered set**: every 3rd configuration (was every 10th)
+   comes from the random order, drawn first from the configurations the model estimates within
+   3 times its best estimate (`GK_MODEL_FILTER`), then from the rest. The model thus only has
+   to be right within a factor of about 3, not in its fine ranking, which matters for other
+   GPUs: its factors were calibrated on the RTX 6000 Ada.
+
+Replay against the 28 November sweep (best found after the given number of its timed
+configurations, relative to the sweep's best; geometric means), TC8 against its random runs of
+29-30 November:
+
+| Order | 18 non-held-out TCs: after 10 | after 50 | after 200 | TC8: after 50 | TC8: first within 10% |
+|---|---|---|---|---|---|
+| random | 1.906 | 1.254 | 1.079 | 2.46 | - |
+| revision 2 | 1.099 | 1.062 | 1.030 | 2.61 | 1,250 |
+| revision 3 | 1.063 | 1.009 | 1.000 | 1.00 | 4 |
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada

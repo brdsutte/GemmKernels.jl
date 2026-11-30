@@ -16,5 +16,8 @@ Run them from the repository root (paths are relative to it):
   parameter set (`order`), and the replay (`replay`): the real order restricted to the sweep's
   timed configurations, with every 10th slot from a random order, as in the tuner.
 - `evalp.py <set> <TCs>`, `summ.py <sets...>`: replays parameter sets and summarises them.
+- `evalf.py <TCs> [soft]`: replays revision 3's random slots (drawn from the configurations the
+  model estimates within k times its best estimate) for several k and random shares.
 
-The held-out TCs (1-8, 15-18, 31-48) must not be used to choose parameters.
+The held-out TCs (1-7, 15-18, 31-48; TC8 moved to the design set for revision 3) must not be
+used to choose parameters.

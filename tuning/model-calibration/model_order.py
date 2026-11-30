@@ -36,6 +36,7 @@ class Params:
     indexing_overhead: float = 1.10    # default indexing's factor over lean32
     strided: str = "flat"              # "flat" (revision 1: 0.25) or "sectors"
     strided_eff: float = 0.25
+    strided_cap: float = 1.0           # "sectors": at most this efficiency for a strided copy
     pad_weight: float = 0.0            # extra factor (padded / unpadded M*N*K) ** pad_weight
     partial_factor: float = 1.0        # factor for partial edge tiles
     layouts_per_structure: int = 4
@@ -58,6 +59,12 @@ REV2 = Params(kernel_factor=(('pipelined', 1.938), ('pipelined_ng', 2.223),
                              ('pipelined_async_2', 1.788), ('pipelined_async_3', 1.788), ('pipelined_async_4', 1.788),
                              ('pipelined_async_db_2', 2.370), ('pipelined_async_db_3', 2.370), ('pipelined_async_db_4', 2.370)),
               indexing_overhead=1.0, partial_factor=0.868, repeat_penalty=0.2, penalty_mode="log")
+# revision 3: as revision 2, with the register estimate soft (structures over it 20% slower,
+# one block per SM); its random slots (every 3rd, from the configurations estimated within 3
+# times the best estimate) are calib.replay_filtered(k = 3, every = 3)
+REV3 = replace(REV2, soft_validity=True, soft_factor=1.2)
+# revision 3 with the sector-counting estimate of strided copies
+REV3S = replace(REV3, strided="sectors", strided_eff=0.125, strided_cap=0.25)
 
 # ------------------------------------------------------------------------------------------
 # Padding (as configs/configs.jl's pad_extents)
@@ -142,13 +149,32 @@ def copy_efficiency(dims, ext, unpadded, n, wv, partial, strided_mode, strided_e
     if dims[0] != 1:
         if strided_mode == "flat":
             return (strided_eff, True)
-        raise NotImplementedError("strided='sectors' is not implemented yet")
+        return (strided_eff, True)   # "sectors": refined in layout_effs
     seg = min(run, wv) * elsize
     misaligned = (run * elsize) % 32 != 0
     eff = seg / (32 * -(-seg // 32) + (16 if misaligned else 0))
     if partial and (unpadded[dims[0] - 1] * elsize) % 32 != 0:
         eff *= 0.9
     return (min(eff, 1.0), True)
+
+@lru_cache(maxsize=None)
+def sector_efficiency(vec_dims, other_dims, ext, wv, wo, elsize=2):
+    """bytes used / bytes of the 32-byte sectors a warp's copy tile touches: wv elements along
+    the copied (vector) dimension, whose modes are at tensor positions vec_dims (first mode
+    fastest), times wo along the other dimension (positions other_dims)"""
+    def offsets(dims, count):
+        strides = [math.prod(ext[:q - 1]) for q in dims]
+        exts = [ext[q - 1] for q in dims]
+        out = []
+        for v in range(count):
+            off, rest = 0, v
+            for e, st in zip(exts, strides):
+                off += (rest % e) * st; rest //= e
+            out.append(off)
+        return out
+    ov, oo = offsets(vec_dims, wv), offsets(other_dims, wo)
+    sectors = {((a + b) * elsize) // 32 for a in ov for b in oo}
+    return wv * wo * elsize / (32 * len(sectors))
 
 def adjacent(num, d1, d2, col_major):
     if col_major:
@@ -273,14 +299,29 @@ def layout_effs(s, p, padded, a_col, b_col, d_col, pM, pN, pK, P=REV1):
     effA, ok = (copy_efficiency(positions(A, pM), padded, p.extents, tA[0], wA[0], partial, sm, se) if a_col else
                 copy_efficiency(positions(A, pK), padded, p.extents, tA[1], wA[1], partial, sm, se))
     if not ok: return None
+    if P.strided == "sectors" and (positions(A, pM) if a_col else positions(A, pK))[0] != 1:
+        effA = P.strided_eff * sector_efficiency(positions(A, pM) if a_col else positions(A, pK),
+                                                 positions(A, pK) if a_col else positions(A, pM), padded,
+                                                 wA[0] if a_col else wA[1], wA[1] if a_col else wA[0]) / (2 / 32)
+        effA = min(effA, P.strided_cap)
     tB = adjacent(nB, BK, BN, b_col); wB = adjacent(32 * nB, BK, BN, b_col)
     effB, ok = (copy_efficiency(positions(B, pK), padded, p.extents, tB[0], wB[0], partial, sm, se) if b_col else
                 copy_efficiency(positions(B, pN), padded, p.extents, tB[1], wB[1], partial, sm, se))
     if not ok: return None
+    if P.strided == "sectors" and (positions(B, pK) if b_col else positions(B, pN))[0] != 1:
+        effB = P.strided_eff * sector_efficiency(positions(B, pK) if b_col else positions(B, pN),
+                                                 positions(B, pN) if b_col else positions(B, pK), padded,
+                                                 wB[0] if b_col else wB[1], wB[1] if b_col else wB[0]) / (2 / 32)
+        effB = min(effB, P.strided_cap)
     tD = adjacent(nC, BM, BN, d_col); wD = adjacent(32 * nC, BM, BN, d_col)
     effD, ok = (copy_efficiency(positions(D, pM), padded, p.extents, tD[0], wD[0], partial, sm, se) if d_col else
                 copy_efficiency(positions(D, pN), padded, p.extents, tD[1], wD[1], partial, sm, se))
     if not ok: return None
+    if P.strided == "sectors" and (positions(D, pM) if d_col else positions(D, pN))[0] != 1:
+        effD = P.strided_eff * sector_efficiency(positions(D, pM) if d_col else positions(D, pN),
+                                                 positions(D, pN) if d_col else positions(D, pM), padded,
+                                                 wD[0] if d_col else wD[1], wD[1] if d_col else wD[0]) / (2 / 32)
+        effD = min(effD, P.strided_cap)
     if partial:
         Mtot = math.prod(padded[m - 1] for m in p.Mmodes); Ntot = math.prod(padded[m - 1] for m in p.Nmodes)
         if not (Mtot % tA[0] == 0 and Ntot % tB[1] == 0 and Mtot % tD[0] == 0 and Ntot % tD[1] == 0):

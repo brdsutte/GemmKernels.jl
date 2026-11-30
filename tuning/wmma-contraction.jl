@@ -166,7 +166,12 @@ end
 # The model's order, with every RANDOM_EVERY-th configuration from the random order. Its
 # length is that of the whole space (as tune.jl reports coverage); configurations it yields
 # twice are skipped by tune.jl.
-const RANDOM_EVERY = 10
+# Revision 3 (see MODEL-ORDER.md): every 3rd configuration comes from the random order, and
+# those random configurations are drawn first from the ones the model estimates within
+# MODEL_FILTER (GK_MODEL_FILTER, default 3) times its best estimate; only when the random order
+# has no more of those does it continue with the rest of the space (in a new random order).
+const RANDOM_EVERY = ModelOrder.REVISION >= 3 ? 3 : 10
+const MODEL_FILTER = ModelOrder.REVISION >= 3 ? parse(Float64, get(ENV, "GK_MODEL_FILTER", "3")) : Inf
 
 struct ModelOrderIterator{R}
     problem::Any
@@ -195,17 +200,32 @@ end
 function Base.iterate(it::ModelOrderIterator, state = nothing)
     if state === nothing
         candidates, _ = model_order(it.problem)
-        state = (candidates, 1, 0, nothing)
+        p = ModelOrder.Problem(it.problem.name, collect(it.problem.extents))
+        # the best estimate (the first candidate's: the order starts with the lowest estimate)
+        best = isempty(candidates) ? Inf : ModelOrder.score(first(candidates); gpu = model_gpu(), problem = p)
+        # random phase 1: filtered by the model; phase 2: the rest, in a new random order
+        state = (candidates, 1, 0, (1, it.random, nothing), (p, best))
     end
-    candidates, i, n, rstate = state
+    candidates, i, n, (phase, random, rstate), (p, best) = state
     n += 1
     # every RANDOM_EVERY-th, and after the model's list, from the random order
     if n % RANDOM_EVERY == 0 || i > length(candidates)
-        r = rstate === nothing ? iterate(it.random) : iterate(it.random, rstate)
-        r === nothing && return nothing
-        return r[1], (candidates, i, n, r[2])
+        while true
+            r = rstate === nothing ? iterate(random) : iterate(random, rstate)
+            if r === nothing
+                phase == 1 && isfinite(MODEL_FILTER) || return nothing
+                phase, random, rstate = 2, random_config_iterator(it.problem), nothing
+                continue
+            end
+            rstate = r[2]
+            if phase == 1 && isfinite(MODEL_FILTER) &&
+               !(ModelOrder.score(r[1]; gpu = model_gpu(), problem = p) <= MODEL_FILTER * best)
+                continue
+            end
+            return r[1], (candidates, i, n, (phase, random, rstate), (p, best))
+        end
     end
-    return candidates[i], (candidates, i + 1, n, rstate)
+    return candidates[i], (candidates, i + 1, n, (phase, random, rstate), (p, best))
 end
 
 function random_config_iterator(problem)
