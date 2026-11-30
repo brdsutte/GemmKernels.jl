@@ -487,7 +487,21 @@ end
 
 ## output
 
+# Plots the best configuration of every problem relative to cuTENSOR: once against cuTENSOR with
+# its GETT algorithm forced (baseline_times; <device>.pdf, as in the paper) and once against
+# cuTENSOR with its own choice of algorithm (baseline_own_times; <device>-cutensor-own.pdf), and
+# writes both times per problem to <device>.csv.
 function plot_best_configs(all_configs, best_configs)
+    plot_best_configs(all_configs, best_configs, :baseline_times, "cuTENSOR, GETT forced", "")
+    if hasproperty(best_configs, :baseline_own_times)
+        plot_best_configs(all_configs, best_configs, :baseline_own_times, "cuTENSOR, own choice", "-cutensor-own")
+    else
+        @warn "best-configs.bin has no times for cuTENSOR with its own choice of algorithm; remove it to benchmark again"
+    end
+    write_best_configs_csv(best_configs, joinpath(@__DIR__, "$(name(device())).csv"))
+end
+
+function plot_best_configs(all_configs, best_configs, baseline, baseline_label, suffix)
     markershapes = Dict(
         "NN" => :circle,
         "NT" => :dtriangle,
@@ -497,7 +511,7 @@ function plot_best_configs(all_configs, best_configs)
 
     p = plot()
     plot!(guidefontsize=8)
-    ylabel!("Performance relative to cuTENSOR [%]")
+    ylabel!("Performance relative to $baseline_label [%]")
 
     problems = generate_problems()
     idx = 1:length(problems)
@@ -511,10 +525,11 @@ function plot_best_configs(all_configs, best_configs)
     for (i, problem) in enumerate(problems)
         name_idx = findfirst(el -> el["parseableName"] == problem.name, jsonData)
         name_idx == nothing && error("Unknown parseable name: $(problem.name)")
-        push!(labels, "$i")
+        push!(labels, "$name_idx")   # the TC's number, also when GK_PROBLEMS selects a subset
 
         best_config = select_configs(best_configs, problem)
-        if isempty(best_config)
+        # (a baseline that failed to run has infinite times: leave its bar out)
+        if isempty(best_config) || !isfinite(minimum(best_config[1, baseline]))
             push!(coverage, 0)
             push!(ratios, 0)
             push!(ratios_lo, 0)
@@ -524,9 +539,9 @@ function plot_best_configs(all_configs, best_configs)
         best_config = best_config[1, :]
         configs = select_configs(all_configs, problem)
 
-        push!(ratios, 100 * perf_ratio(best_config.gemmkernels_times, best_config.baseline_times))
-        push!(ratios_lo, 100 * perf_ratio_lo(best_config.gemmkernels_times, best_config.baseline_times))
-        push!(ratios_hi, 100 * perf_ratio_hi(best_config.gemmkernels_times, best_config.baseline_times))
+        push!(ratios, 100 * perf_ratio(best_config.gemmkernels_times, best_config[baseline]))
+        push!(ratios_lo, 100 * perf_ratio_lo(best_config.gemmkernels_times, best_config[baseline]))
+        push!(ratios_hi, 100 * perf_ratio_hi(best_config.gemmkernels_times, best_config[baseline]))
         push!(coverage, 100 * size(configs, 1) / length(config_iterator(problem)))
     end
 
@@ -575,5 +590,31 @@ function plot_best_configs(all_configs, best_configs)
     annotate!(p, 9, mean_speedup_combine + text_margin, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
 
     plot!(size=(600, 325)) # default (600, 400)
-    savefig(p, joinpath(@__DIR__, "$(name(device())).pdf"))
+    savefig(p, joinpath(@__DIR__, "$(name(device()))$suffix.pdf"))
+end
+
+# One line per problem: our best time and both cuTENSOR times (minimum over the samples, in µs),
+# and our performance relative to each. (The kernels cuTENSOR ran are in baseline-data.bin.)
+function write_best_configs_csv(best_configs, path)
+    us(times) = round(1e6 * minimum(times); digits = 2)
+    pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N]
+    cols = filter(c -> hasproperty(best_configs, c), cols)
+    own = hasproperty(best_configs, :baseline_own_times)
+    open(path, "w") do io
+        println(io, join(["tc", "name", "ours_us", "cutensor_gett_us", "cutensor_own_us",
+                          "pct_of_cutensor_gett", "pct_of_cutensor_own", string.(cols)...], ","))
+        for problem in generate_problems()
+            i = findfirst(el -> el["parseableName"] == problem.name, jsonData)
+            rows = select_configs(best_configs, problem)
+            (rows === nothing || isempty(rows)) && continue
+            r = rows[1, :]
+            own_us = own ? us(r.baseline_own_times) : NaN
+            own_pct = own ? pct(r.gemmkernels_times, r.baseline_own_times) : NaN
+            println(io, join(Any[i, problem.name, us(r.gemmkernels_times), us(r.baseline_times), own_us,
+                                 pct(r.gemmkernels_times, r.baseline_times), own_pct,
+                                 (r[c] for c in cols)...], ","))
+        end
+    end
+    @info "Wrote $path"
 end

@@ -553,12 +553,13 @@ function benchmark_configs(all_configs)
     select!(candidate_configs, Not(:time))
 
     # benchmark
-    nbenchmarks = size(candidate_configs, 1) + size(problems, 1)
+    nbenchmarks = size(candidate_configs, 1) + 2 * size(problems, 1)
     p = Progress(nbenchmarks * BENCHMARK_SAMPLES; desc="Benchmarking:", showspeed=true, output=PROGRESS_OUTPUT)
     best_configs = similar(all_configs, 0)
 
     best_configs.gemmkernels_times = Vector{Float64}[]
-    best_configs.baseline_times = Vector{Float64}[]
+    best_configs.baseline_times = Vector{Float64}[]       # cuTENSOR, GETT forced
+    best_configs.baseline_own_times = Vector{Float64}[]   # cuTENSOR, its own choice of algorithm
     best_configs.padded_extents = Vector{Int}[]
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
@@ -568,8 +569,21 @@ function benchmark_configs(all_configs)
 
         data = allocate_data(problem)
 
-        # measure baseline
+        # measure baseline: cuTENSOR with GETT forced, and with its own choice of algorithm
         baseline_times = []
+        baseline_own_times = Float64[]
+        function measure_baseline!(times, algo)
+            # warm-up
+            args = prepare_baseline(problem, data...; algo)
+            execute_baseline(problem, data...; args...)
+            wait_if_throttling()
+
+            for i in 1:BENCHMARK_SAMPLES
+                prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
+                push!(times, device_time(prof))
+                next!(p)
+            end
+        end
 
         # Override baseline in plot.
         TARGET_PERF_FILE = get(ENV, "GK_TARGET_PERFS", "")
@@ -584,19 +598,13 @@ function benchmark_configs(all_configs)
 
             push!(baseline_times, best_configs_reference_times[problem_idx])
         else
-            let
-                # warm-up
-                args = prepare_baseline(problem, data...)
-                execute_baseline(problem, data...; args...)
-                wait_if_throttling()
-
-                for i in 1:BENCHMARK_SAMPLES
-                    prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
-                    cur_time = device_time(prof)
-                    push!(baseline_times, cur_time)
-                    next!(p)
-                end
-            end
+            measure_baseline!(baseline_times, :gett)
+        end
+        try
+            measure_baseline!(baseline_own_times, :default)
+        catch err
+            @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
+            baseline_own_times = fill(Inf, BENCHMARK_SAMPLES)
         end
 
         # measure gemmkernels
@@ -631,7 +639,7 @@ function benchmark_configs(all_configs)
         end
 
         if best_config !== nothing
-            best_config = (; baseline_times, best_config...)
+            best_config = (; baseline_times, baseline_own_times, best_config...)
             push!(best_configs, best_config)
         end
     end
@@ -728,8 +736,12 @@ function main()
 
     problems = generate_problems()
 
-    # Gather baseline performance and results
+    # Gather baseline performance and results. cuTENSOR is measured twice: with its GETT
+    # algorithm forced (the baseline of the paper, and the tuner's target) and with the
+    # algorithm it chooses itself with its own heuristic (which may be TTGT: transpose, GEMM,
+    # transpose). Both are reported; only the forced-GETT time drives the tuning.
     baseline_performances = Dict()
+    baseline_own_performances = Dict()
     baseline_data = Dict()
     reference_result_dir = get_scratch!(GemmKernels, "reference_results")
     reference_results = Dict()
@@ -737,7 +749,8 @@ function main()
         worker = addworkers(1; tag="baseline")[1]
         @showprogress desc="Measuring baselines:" for problem in problems
             path = tempname(reference_result_dir)
-            baseline_performances[problem] = remotecall_fetch(worker) do
+            baseline_performances[problem], baseline_own_performances[problem], baseline_data["$problem"] =
+            remotecall_fetch(worker) do
                 data = allocate_data(problem)
                 initialize_data(problem, data...)
 
@@ -745,33 +758,44 @@ function main()
                 result = Array(calculate_reference(problem, data...))
                 serialize(path, result)
 
-                # warm-up
-                args = prepare_baseline(problem, data...)
-                execute_baseline(problem, data...; args...)
-                wait_if_throttling()
+                function measure_baseline(algo)
+                    # warm-up
+                    args = prepare_baseline(problem, data...; algo)
+                    execute_baseline(problem, data...; args...)
+                    wait_if_throttling()
 
-                # measure
-                measurements = []
-                while need_more_measurements(measurements)
+                    # measure
+                    measurements = []
+                    while need_more_measurements(measurements)
+                        prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
+                        cur_time = device_time(prof)
+                        push!(measurements, cur_time)
+                    end
+
                     prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
-                    cur_time = device_time(prof)
-                    push!(measurements, cur_time)
+                    measurements, unique(prof.device.name)
                 end
-
-                prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
-                baseline_data["$problem"] = Dict(
-                    "times" => measurements,
-                    "kernels" => prof.device.name,
-                )
+                gett_times, gett_kernels = measure_baseline(:gett)
+                own_times, own_kernels = try
+                    measure_baseline(:default)
+                catch err
+                    @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
+                    [Inf], String[]
+                end
 
                 for arr in data
                     CUDA.unsafe_free!(arr)
                 end
 
-                minimum(measurements)
+                minimum(gett_times), minimum(own_times),
+                Dict("times" => gett_times, "kernels" => gett_kernels,
+                     "own_times" => own_times, "own_kernels" => own_kernels)
             end
             @assert isfile(path)
             reference_results[problem] = path
+            @info "cuTENSOR on $problem: $(prettytime(baseline_performances[problem])) with GETT forced, " *
+                  "$(prettytime(baseline_own_performances[problem])) with its own choice " *
+                  "($(join(baseline_data["$problem"]["own_kernels"], ", ")))"
         end
         try
             rmprocs(worker; waitfor=30)
@@ -991,7 +1015,8 @@ function main()
         best_event_time = Ref(Inf)
         best_event_config_time = Ref(Inf)
         target_time = baseline_performances[problem]
-        println(" - target time: $(prettytime(target_time))")
+        println(" - target time: $(prettytime(target_time)) (cuTENSOR with GETT forced; " *
+                "with its own choice of algorithm: $(prettytime(baseline_own_performances[problem])))")
         if best_time != Inf
             perf_percentage = round(100 * target_time / best_time; digits=2)
             println(" - best time so far: $(prettytime(best_time)) ($perf_percentage%)")

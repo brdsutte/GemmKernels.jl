@@ -103,8 +103,10 @@ for tc in TCS
     end
     data = allocate_data(problem)
     initialize_data(problem, data...)
-    baseline_args = prepare_baseline(problem, data...)
+    baseline_args = prepare_baseline(problem, data...; algo = :gett)
     report("cuTENSOR", load(() -> execute_baseline(problem, data...; baseline_args...))...)
+    own_args = prepare_baseline(problem, data...; algo = :default)
+    report("cuTENSOR own choice", load(() -> execute_baseline(problem, data...; own_args...))...)
     foreach(CUDA.unsafe_free!, data)
     GC.gc(true); CUDA.reclaim()
 end
