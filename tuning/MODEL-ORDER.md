@@ -209,6 +209,19 @@ configurations, relative to the sweep's best; geometric means), TC8 against its 
 | revision 2 | 1.099 | 1.062 | 1.030 | 2.61 | 1,250 |
 | revision 3 | 1.063 | 1.009 | 1.000 | 1.00 | 4 |
 
+The 29 held-out TCs (1-7, 15-18, 31-48), replayed once against the same sweep after revision 3
+was frozen (`model-calibration/evalho3.py`):
+
+| Order | after 10 | after 25 | after 50 | after 100 | after 200 | first within 10% |
+|---|---|---|---|---|---|---|
+| random | 2.327 | 1.589 | 1.335 | 1.186 | 1.093 | - |
+| revision 2 | 1.578 | 1.279 | 1.179 | 1.092 | 1.046 | 34 |
+| revision 3 | 1.084 | 1.058 | 1.040 | 1.028 | 1.015 | 9 |
+
+After 50 configurations revision 3 is better than revision 2 on 21 of the 29 TCs, worse on 1
+(by less than 2%) and equal on 7. The Julia revision 3 gives the same estimates as the Python
+one on all 709,884 configurations of the sweep (largest relative difference 4e-16).
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada
