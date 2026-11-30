@@ -222,6 +222,24 @@ After 50 configurations revision 3 is better than revision 2 on 21 of the 29 TCs
 (by less than 2%) and equal on 7. The Julia revision 3 gives the same estimates as the Python
 one on all 709,884 configurations of the sweep (largest relative difference 4e-16).
 
+GPU comparison (30 November, `rev3-chain.sh`): revision 3 on the eight TCs of the earlier
+comparisons (1, 5, 16, 18, 33, 41, 47 held out; 8 in the design set), seeds 1 and 2, 20 minutes
+per TC, against the random runs of the revision-2 comparison with the same seeds (the same
+random orders). Best found, relative to the best of all runs (revision 2, revision 3 and
+random) on the TC, geometric mean over the 16 runs:
+
+| Order | after 15 min | after 20 min | without TC8: after 15 min | after 20 min |
+|---|---|---|---|---|
+| random | 1.092 | 1.074 | 1.099 | 1.078 |
+| revision 2 | 1.142 | 1.141 | 1.006 | 1.005 |
+| revision 3 | 1.015 | 1.009 | 1.018 | 1.011 |
+
+Revision 3 finds TC8's best within a minute in both runs (revision 2: 2.7-2.8 times the best
+after 20 minutes) and is within 1-3% of the best on every TC after 20 minutes; it is worse than
+random with the same seed in one run (TC16, by 0.3%). On the seven other TCs it gives up about
+0.6% against revision 2 (most on TC33, 41 and 47, up to 2.7%), the price of every third
+configuration being a random one.
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada
