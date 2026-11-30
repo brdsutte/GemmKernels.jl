@@ -10,6 +10,10 @@
 #   nice -n 19 julia +1.11 --project=tuning tuning/inspect-slow.jl tuning/verify/configs.arrow [out dir]
 #
 # GK_INSPECT_PER_GROUP: configurations per group and kind (slow / fast), default 6.
+# GK_INSPECT_KERNELS: comma-separated kernel strings, to sample per kernel (slow: over 500 times
+# slower than the TC's best; fast: under 30 times, with as many accumulators per thread)
+# instead of the original pipelined study. The CSV records registers and the stack frame (bytes
+# of local memory per thread) from the SASS.
 
 using CUDA, GemmKernels, DataFrames, Random, Printf
 import Arrow
@@ -17,6 +21,10 @@ import Arrow
 const CONFIGS = ARGS[1]
 const OUT = get(ARGS, 2, "slow-sass")
 const PER_GROUP = parse(Int, get(ENV, "GK_INSPECT_PER_GROUP", "6"))
+# GK_INSPECT_KERNELS (comma-separated kernel strings, or "all"): sample per kernel instead
+const KERNELS_TO_INSPECT = let v = strip(get(ENV, "GK_INSPECT_KERNELS", ""))
+    isempty(v) ? nothing : v == "all" ? nothing : String.(split(v, ','))
+end
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
 # the RTX 6000 Ada, without asking the device
@@ -34,21 +42,37 @@ df = DataFrame(Arrow.Table(CONFIGS))
 best = combine(groupby(filter(r -> r.status == "success" && r.time > 0, df), :name), :time => minimum => :best)
 df = innerjoin(df, best; on = :name)
 df.ratio = df.time ./ df.best
-pip = filter(r -> r.kernel_str == "pipelined" && acc(r) >= 128, df)
-
 selected = []
 Random.seed!(1)
-for (a, w) in [(128, 1), (128, 2), (128, 4), (256, 1), (256, 2)]
-    group = filter(r -> acc(r) == a && warps(r) == w && isfinite(r.time) && r.time > 0, pip)
-    for (kind, cond) in (("slow", r -> r.ratio > 500), ("fast", r -> r.ratio < 30))
-        rows = filter(cond, group)
-        for r in first(shuffle(collect(eachrow(rows))), PER_GROUP)
+if KERNELS_TO_INSPECT === nothing
+    # the original study: pipelined, by accumulators and warps
+    pip = filter(r -> r.kernel_str == "pipelined" && acc(r) >= 128, df)
+    for (a, w) in [(128, 1), (128, 2), (128, 4), (256, 1), (256, 2)]
+        group = filter(r -> acc(r) == a && warps(r) == w && isfinite(r.time) && r.time > 0, pip)
+        for (kind, cond) in (("slow", r -> r.ratio > 500), ("fast", r -> r.ratio < 30))
+            rows = filter(cond, group)
+            for r in first(shuffle(collect(eachrow(rows))), PER_GROUP)
+                push!(selected, (kind, r))
+            end
+        end
+    end
+    for r in eachrow(filter(r -> r.status == "crashed_during_measure", pip))
+        push!(selected, ("crashed", r))
+    end
+else
+    # per kernel: configurations over 500 times slower than their TC's best ("slow") and,
+    # with as many accumulators per thread (at least the slow ones' smallest), ones under 30
+    # times ("fast")
+    for k in KERNELS_TO_INSPECT
+        rows = filter(r -> r.kernel_str == k && isfinite(r.time) && r.time > 0, df)
+        slow = filter(r -> r.ratio > 500, rows)
+        min_acc = isempty(slow) ? 128 : minimum(acc, eachrow(slow))
+        fast = filter(r -> r.ratio < 30 && acc(r) >= min_acc, rows)
+        println("$k: $(nrow(slow)) slow, $(nrow(fast)) fast with at least $min_acc accumulators per thread")
+        for (kind, group) in (("slow", slow), ("fast", fast)), r in first(shuffle(collect(eachrow(group))), PER_GROUP)
             push!(selected, (kind, r))
         end
     end
-end
-for r in eachrow(filter(r -> r.status == "crashed_during_measure", pip))
-    push!(selected, ("crashed", r))
 end
 println("$(length(selected)) configurations")
 
@@ -65,7 +89,7 @@ end
 
 mkpath(OUT)
 csv = open(joinpath(OUT, "inspect-slow.csv"), "w")
-println(csv, "file,kind,name,ratio,acc,warps,compile_s,sass_instructions,max_register,ldl,stl,resources,config")
+println(csv, "file,kind,name,kernel,ratio,acc,warps,compile_s,sass_instructions,max_register,registers,frame_bytes,ldl,stl,resources,config")
 for (i, (kind, r)) in enumerate(selected)
     problem = problems[r.name]
     row = NamedTuple(r)
@@ -102,9 +126,11 @@ for (i, (kind, r)) in enumerate(selected)
         m === nothing || (res = strip(m.captures[1]))
     end
     maxreg = isempty(regs) ? -1 : maximum(regs)
-    println("$(round(t; digits = 1)) s, $(length(lines)) instructions, R$maxreg, LDL $ldl, STL $stl, $res"); flush(stdout)
-    println(csv, join([file, kind, r.name, r.ratio, acc(r), warps(r), round(t; digits = 2), length(lines),
-                       maxreg, ldl, stl, "\"$res\"", "\"$desc\""], ','))
+    m = match(r"SHI_REGISTERS=(\d+)", sass); nregs = m === nothing ? -1 : parse(Int, m.captures[1])
+    m = match(r"IADD3 R1, R1, -0x([0-9a-f]+)", sass); frame = m === nothing ? 0 : parse(Int, m.captures[1]; base = 16)
+    println("$(round(t; digits = 1)) s, $(length(lines)) instructions, $nregs registers, frame $frame bytes, LDL $ldl, STL $stl, $res"); flush(stdout)
+    println(csv, join([file, kind, r.name, r.kernel_str, r.ratio, acc(r), warps(r), round(t; digits = 2), length(lines),
+                       maxreg, nregs, frame, ldl, stl, "\"$res\"", "\"$desc\""], ','))
     flush(csv)
 end
 close(csv)
