@@ -102,8 +102,8 @@ function layouts(problem, row)
         c = merge(row, (; is_A_col_major = a, is_B_col_major = b, is_D_col_major = d,
                           PERM_M = pM, PERM_N = pN, PERM_K = pK))
         precheck_config(c; max_shmem = gpu.smem_per_block) === nothing || continue
-        # layouts whose copies would cross a mode boundary are rejected by GemmKernels anyway
-        isfinite(ModelOrder.score(c; gpu, problem = p)) || continue
+        # (layouts whose copies would cross a mode boundary are rejected by GemmKernels, cheaply;
+        # the model's own validity rules are not applied, as they can be too strict)
         push!(out, c)
     end
     if length(out) > MAXLAY
