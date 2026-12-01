@@ -147,8 +147,9 @@ const BENCHMARK_CANDIDATES = 3
 
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
-# phase 3: pause before every profiled run, in seconds, plus BENCHMARK_COOLING times the
-# variant's previous run time, so that the GPU stays cool as during the sweep
+# phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
+# in seconds, plus BENCHMARK_COOLING times the variant's previous run time, so that the GPU
+# stays cool as during the sweep
 const BENCHMARK_PAUSE = parse(Float64, get(ENV, "GK_BENCHMARK_PAUSE", "0.2"))
 const BENCHMARK_COOLING = 3.0
 
@@ -787,9 +788,12 @@ function main()
                     execute_baseline(problem, data...; args...)
                     wait_if_throttling()
 
-                    # measure
+                    # measure, with a pause before every run so that the GPU stays cool, as in
+                    # phase 3 and during the sweep
                     measurements = []
                     while need_more_measurements(measurements)
+                        sleep(BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(measurements) ? 0.0 : last(measurements)))
+                        wait_if_throttling()
                         prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
                         cur_time = device_time(prof)
                         push!(measurements, cur_time)
