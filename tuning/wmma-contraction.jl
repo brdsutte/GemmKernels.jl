@@ -560,54 +560,57 @@ function plot_best_configs(all_configs, best_configs)
     mean_speedup_combine = geomean(max.(ratios, 100))
     own_valid = filter(!isnan, own_ratios)
     mean_own = isempty(own_valid) ? NaN : geomean(own_valid)
-    ymax = max(mean_speedup + 10, mean_speedup_combine + 10, 150)
+
+    # Logarithmic y-axis, from just below the lowest to just above the highest bar, error bar or
+    # diamond, so that nothing is cut off: on a log scale, 2x faster and 2x slower look alike, and
+    # outliers (forced GETT is 10-14x slower than cuTENSOR's own choice on TC14, 28 and 30) don't
+    # squash the other bars. Missing bars (no result for a TC) are left out.
+    present(r) = r > 0 ? Float64(r) : NaN
+    bars = present.(ratios)
+    bars_lo = present.(ratios_lo)
+    bars_hi = present.(ratios_hi)
+    shown = filter(isfinite, vcat(bars, bars_lo, bars_hi, own_ratios, [mean_speedup, mean_speedup_combine, 100]))
+    ylo, yhi = minimum(shown) / 1.15, maximum(shown) * 1.15
+
+    # gridlines at round percentages: the densest set that gives at most 16 within the range
+    tick_sets = (
+        [10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300,
+         350, 400, 500, 600, 700, 800, 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000],
+        [10, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150, 200, 250, 300, 400, 500, 700, 1000,
+         1500, 2000, 3000, 5000, 10000],
+        [10, 20, 30, 50, 70, 100, 150, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 5000, 7000, 10000],
+        [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000])
+    in_range(set) = filter(t -> ylo <= t <= yhi, set)
+    k = findfirst(set -> length(in_range(set)) <= 16, tick_sets)
+    ticks = in_range(tick_sets[something(k, length(tick_sets))])
 
     bar!(p, idx, legend=false,
          xticks=(idx, labels), xrotation=90, xtickfont=font(5),
-         ratios, err=(ratios .- ratios_lo, ratios_hi .- ratios),
-         color=colors, ylims=(0, ymax),
-        #  series_annotations=text.(annotations, :top, 6, rotation = 90),
+         bars, err=(bars .- bars_lo, bars_hi .- bars), fillto=ylo,
+         color=colors, yscale=:log10, ylims=(ylo, yhi),
+         yticks=(ticks, ["$(t)%" for t in ticks]), ytickfont=font(6),
+         grid=:y, gridalpha=0.3, gridlinewidth=0.5,
          # xxx: work around title getting cut off
          left_margin=1Plots.cm, bottom_margin=1Plots.cm)
+    hline!([100], color=:gray, linewidth=0.8)   # cuTENSOR with GETT forced
 
-    # # put the coverage percentage and relative performance in the bar
-    # annotations = map(coverage, ratios) do cov_pct, perf_pct
-    #     "   $(round(Int, cov_pct))% | $(round(Int, perf_pct))%"
-    # end
-    # annotate!(p, idx, 0, text.(annotations, 4, rotation=90, :left))
-
-    # put the coverage percentage and relative performance in the bar
-    annotations = map(coverage, ratios) do cov_pct, perf_pct
-        "   $(round(Int, perf_pct))%"
-    end
-    annotate!(p, idx, 0, text.(annotations, 4, rotation=90, :left))
+    # put our relative performance at the bottom of each bar
+    annotations = map(r -> r > 0 ? "   $(round(Int, r))%" : "", ratios)
+    annotate!(p, idx, ylo, text.(annotations, 4, rotation=90, :left))
 
     # draw geometric mean of speedup factors
-    text_margin = 0.25
+    label_x = min(9, length(idx))
     hline!([mean_speedup], color=:black, linestyle=:dash)
-    annotate!(p, 9, mean_speedup + text_margin, text(L"\mathrm{GM}_1: %$(round(Int, mean_speedup))\%", 7, rotation=0, :left, :bottom, color=:black))
+    annotate!(p, label_x, mean_speedup * 1.01, text(L"\mathrm{GM}_1: %$(round(Int, mean_speedup))\%", 7, rotation=0, :left, :bottom, color=:black))
 
     hline!([mean_speedup_combine], color=:red, linestyle=:dash)
-    annotate!(p, 9, mean_speedup_combine + text_margin, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
+    annotate!(p, label_x, mean_speedup_combine * 1.01, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
 
     # cuTENSOR with its own choice of algorithm, relative to the same 100%, and its geometric mean
     if !isempty(own_valid)
-        # where forced GETT is pathological, cuTENSOR's own choice can be 10x faster or more (TC14,
-        # 28, 30): such diamonds would squash the bars, so they go at the top edge as an upward
-        # triangle labelled with their value (bars above the top are cut off as before)
-        inside = [r <= ymax ? r : NaN for r in own_ratios]
-        above = [r > ymax ? r : NaN for r in own_ratios]
-        scatter!(p, idx, inside, marker=:diamond, markersize=2.5, markerstrokewidth=0, color=:blue)
-        if any(!isnan, above)
-            top = 0.97 * ymax
-            scatter!(p, idx, [isnan(r) ? NaN : top for r in above], marker=:utriangle, markersize=3,
-                     markerstrokewidth=0, color=:blue)
-            for (x, r) in zip(idx, above)
-                isnan(r) || annotate!(p, x, top, text("$(round(Int, r))%  ", 4, rotation=90, :right, color=:blue))
-            end
-        end
+        scatter!(p, idx, own_ratios, marker=:diamond, markersize=2.5, markerstrokewidth=0, color=:blue)
         hline!([mean_own], color=:blue, linestyle=:dot)
-        annotate!(p, max(1, length(idx) ÷ 2), mean_own + text_margin, text("cuTENSOR, own choice (diamonds), GM: $(round(Int, mean_own))%", 7, rotation=0, :left, :bottom, color=:blue))
+        annotate!(p, max(1, length(idx) ÷ 2), mean_own * 1.01, text("cuTENSOR, own choice (diamonds), GM: $(round(Int, mean_own))%", 7, rotation=0, :left, :bottom, color=:blue))
     end
 
     plot!(size=(600, 325)) # default (600, 400)
