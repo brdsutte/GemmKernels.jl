@@ -586,7 +586,7 @@ function plot_best_configs(all_configs, best_configs)
 
     bar!(p, idx, legend=false,
          xticks=(idx, labels), xrotation=90, xtickfont=font(5),
-         bars, err=(bars .- bars_lo, bars_hi .- bars), fillto=ylo,
+         bars, err=(bars .- bars_lo, bars_hi .- bars), fillto=100,   # faster: up from 100%, slower: down
          color=colors, yscale=:log10, ylims=(ylo, yhi),
          yticks=(ticks, ["$(t)%" for t in ticks]), ytickfont=font(6),
          grid=:y, gridalpha=0.3, gridlinewidth=0.5,
@@ -594,14 +594,22 @@ function plot_best_configs(all_configs, best_configs)
          left_margin=1Plots.cm, bottom_margin=1Plots.cm)
     hline!([100], color=:gray, linewidth=0.8)   # cuTENSOR with GETT forced
 
-    # put our relative performance at the bottom of each bar
-    annotations = map(r -> r > 0 ? "   $(round(Int, r))%" : "", ratios)
-    annotate!(p, idx, ylo, text.(annotations, 4, rotation=90, :left))
+    # put our relative performance at the base of each bar (100%), running along the bar
+    for (x, r) in zip(idx, ratios)
+        r > 0 || continue
+        label = " $(round(Int, r))% "
+        if r >= 100
+            annotate!(p, x, 100, text(label, 4, rotation=90, :left))
+        else
+            annotate!(p, x, 100, text(label, 4, rotation=90, :right))
+        end
+    end
 
     # draw geometric mean of speedup factors
     label_x = min(9, length(idx))
     hline!([mean_speedup], color=:black, linestyle=:dash)
-    annotate!(p, label_x, mean_speedup * 1.01, text(L"\mathrm{GM}_1: %$(round(Int, mean_speedup))\%", 7, rotation=0, :left, :bottom, color=:black))
+    # GM2 >= GM1 (when every TC has a result): GM1's label goes below its line, GM2's above it
+    annotate!(p, label_x, mean_speedup / 1.01, text(L"\mathrm{GM}_1: %$(round(Int, mean_speedup))\%", 7, rotation=0, :left, :top, color=:black))
 
     hline!([mean_speedup_combine], color=:red, linestyle=:dash)
     annotate!(p, label_x, mean_speedup_combine * 1.01, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
