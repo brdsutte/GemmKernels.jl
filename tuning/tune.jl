@@ -538,6 +538,94 @@ function get_MNK(extents, modes)
     return MNK
 end
 
+# Phase 3 for one problem: measures cuTENSOR and our candidate configurations (see below) and
+# returns the cuTENSOR times and the best candidate. A function of its own, so that every
+# plan, prepared argument and workspace is unreachable once it returns, and phase 3 can free
+# the problem's memory before the next problem (with these still in scope, GC.gc could not
+# collect them, and the next problem ran out of memory on an 11 GB RTX 2080 Ti).
+function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
+    # Measure cuTENSOR (GETT forced, and its own choice of algorithm) and our candidate
+    # configurations interleaved: one run of each per round, BENCHMARK_SAMPLES rounds, the
+    # order rotating every round, with a pause before every run so that the GPU doesn't
+    # heat up. Measured one after the other with no pauses, as before, the later variants ran
+    # on a warmer GPU; with unlocked clocks a GeForce card then boosts less, and our
+    # configurations (measured after cuTENSOR) came out 11% slower than during the sweep on
+    # median, up to 42% (RTX 2080 Ti, 1 December).
+    variants = []   # (; kind, config, run, times)
+
+    # Override baseline in plot.
+    TARGET_PERF_FILE = get(ENV, "GK_TARGET_PERFS", "")
+    @assert (TARGET_PERF_FILE === "") || isfile(TARGET_PERF_FILE)
+    baseline_times = Float64[]
+    if TARGET_PERF_FILE !== ""
+        println("! Using reference times from old run instead of cuTENSOR times as baseline.")
+        best_configs_reference = open(TARGET_PERF_FILE) do io
+            deserialize(io)
+        end
+
+        best_configs_reference_times = minimum.(best_configs_reference.gemmkernels_times)
+
+        push!(baseline_times, best_configs_reference_times[problem_idx])
+    else
+        gett_args = prepare_baseline(problem, data...; algo = :gett)
+        push!(variants, (; kind = :gett, config = nothing, times = baseline_times,
+                           run = () -> execute_baseline(problem, data...; gett_args...)))
+    end
+    baseline_own_times = Float64[]
+    try
+        own_args = prepare_baseline(problem, data...; algo = :default)
+        execute_baseline(problem, data...; own_args...)
+        push!(variants, (; kind = :own, config = nothing, times = baseline_own_times,
+                           run = () -> execute_baseline(problem, data...; own_args...)))
+    catch err
+        @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
+        append!(baseline_own_times, fill(Inf, BENCHMARK_SAMPLES))
+    end
+    for config in eachrow(select_configs(candidate_configs, problem))
+        params = create_params(config)
+        args = prepare(problem, data...; params...)
+        push!(variants, (; kind = :ours, config, times = Float64[],
+                           run = () -> execute(problem, data...; args...)))
+    end
+
+    # warm-up: compile everything before the profiled runs
+    for v in variants
+        v.run()
+    end
+    synchronize()
+
+    for r in 1:BENCHMARK_SAMPLES, j in 0:length(variants)-1
+        v = variants[mod1(r + j, length(variants))]
+        # pause, longer after long runs, and wait out any throttling
+        sleep(BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(v.times) ? 0.0 : last(v.times)))
+        wait_if_throttling()
+        prof = CUDA.@profile concurrent=false v.run()
+        push!(v.times, device_time(prof))
+        next!(p)
+    end
+
+    # the best of our candidates
+    best_config = nothing
+    for v in variants
+        v.kind == :ours || continue
+        config, times = v.config, v.times
+        if best_config === nothing || minimum(times) < minimum(best_config.gemmkernels_times)
+            padded_extents = Configs.pad_extents(problem.extents, problem.modes, (M = config.BLOCK_M, N = config.BLOCK_N, K = config.BLOCK_K))
+
+            unpadded_MNK = get_MNK(problem.extents, problem.modes)
+            padded_MNK = get_MNK(padded_extents, problem.modes)
+
+            best_config = (; gemmkernels_times = times,
+                             padded_extents = collect(padded_extents),
+                             unpadded_MNK = unpadded_MNK,
+                             padded_MNK = padded_MNK,
+                             copy(config)...)
+        end
+    end
+
+    return baseline_times, baseline_own_times, best_config
+end
+
 function benchmark_configs(all_configs)
     # we only care about successful configurations
     all_configs = all_configs[all_configs[!, "status"] .== "success", :]
@@ -574,84 +662,8 @@ function benchmark_configs(all_configs)
 
         data = allocate_data(problem)
 
-        # Measure cuTENSOR (GETT forced, and its own choice of algorithm) and our candidate
-        # configurations interleaved: one run of each per round, BENCHMARK_SAMPLES rounds, the
-        # order rotating every round, with a pause before every run so that the GPU doesn't
-        # heat up. Measured one after the other with no pauses, as before, the later variants ran
-        # on a warmer GPU; with unlocked clocks a GeForce card then boosts less, and our
-        # configurations (measured after cuTENSOR) came out 11% slower than during the sweep on
-        # median, up to 42% (RTX 2080 Ti, 1 December).
-        variants = []   # (; kind, config, run, times)
-
-        # Override baseline in plot.
-        TARGET_PERF_FILE = get(ENV, "GK_TARGET_PERFS", "")
-        @assert (TARGET_PERF_FILE === "") || isfile(TARGET_PERF_FILE)
-        baseline_times = Float64[]
-        if TARGET_PERF_FILE !== ""
-            println("! Using reference times from old run instead of cuTENSOR times as baseline.")
-            best_configs_reference = open(TARGET_PERF_FILE) do io
-                deserialize(io)
-            end
-
-            best_configs_reference_times = minimum.(best_configs_reference.gemmkernels_times)
-
-            push!(baseline_times, best_configs_reference_times[problem_idx])
-        else
-            gett_args = prepare_baseline(problem, data...; algo = :gett)
-            push!(variants, (; kind = :gett, config = nothing, times = baseline_times,
-                               run = () -> execute_baseline(problem, data...; gett_args...)))
-        end
-        baseline_own_times = Float64[]
-        try
-            own_args = prepare_baseline(problem, data...; algo = :default)
-            execute_baseline(problem, data...; own_args...)
-            push!(variants, (; kind = :own, config = nothing, times = baseline_own_times,
-                               run = () -> execute_baseline(problem, data...; own_args...)))
-        catch err
-            @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
-            append!(baseline_own_times, fill(Inf, BENCHMARK_SAMPLES))
-        end
-        for config in eachrow(select_configs(candidate_configs, problem))
-            params = create_params(config)
-            args = prepare(problem, data...; params...)
-            push!(variants, (; kind = :ours, config, times = Float64[],
-                               run = () -> execute(problem, data...; args...)))
-        end
-
-        # warm-up: compile everything before the profiled runs
-        for v in variants
-            v.run()
-        end
-        synchronize()
-
-        for r in 1:BENCHMARK_SAMPLES, j in 0:length(variants)-1
-            v = variants[mod1(r + j, length(variants))]
-            # pause, longer after long runs, and wait out any throttling
-            sleep(BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(v.times) ? 0.0 : last(v.times)))
-            wait_if_throttling()
-            prof = CUDA.@profile concurrent=false v.run()
-            push!(v.times, device_time(prof))
-            next!(p)
-        end
-
-        # the best of our candidates
-        best_config = nothing
-        for v in variants
-            v.kind == :ours || continue
-            config, times = v.config, v.times
-            if best_config === nothing || minimum(times) < minimum(best_config.gemmkernels_times)
-                padded_extents = Configs.pad_extents(problem.extents, problem.modes, (M = config.BLOCK_M, N = config.BLOCK_N, K = config.BLOCK_K))
-
-                unpadded_MNK = get_MNK(problem.extents, problem.modes)
-                padded_MNK = get_MNK(padded_extents, problem.modes)
-
-                best_config = (; gemmkernels_times = times,
-                                 padded_extents = collect(padded_extents),
-                                 unpadded_MNK = unpadded_MNK,
-                                 padded_MNK = padded_MNK,
-                                 copy(config)...)
-            end
-        end
+        baseline_times, baseline_own_times, best_config =
+            benchmark_problem(problem, problem_idx, data, candidate_configs, p)
 
         if best_config !== nothing
             best_config = (; baseline_times, baseline_own_times, best_config...)
