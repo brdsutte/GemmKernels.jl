@@ -642,6 +642,15 @@ function benchmark_configs(all_configs)
             best_config = (; baseline_times, baseline_own_times, best_config...)
             push!(best_configs, best_config)
         end
+
+        # free this problem's tensors before allocating the next problem's: TC6, TC7 and TC8 need
+        # 5 GiB each, so on an 11 GB RTX 2080 Ti TC7 found TC6's tensors still allocated, and
+        # cuTENSOR's own choice (TTGT, with a workspace) ran out of memory on TC7 and TC8
+        for arr in data
+            CUDA.unsafe_free!(arr)
+        end
+        GC.gc(true)
+        CUDA.reclaim()
     end
 
     return best_configs
