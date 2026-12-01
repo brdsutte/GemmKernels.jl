@@ -560,8 +560,7 @@ function plot_best_configs(all_configs, best_configs)
     mean_speedup_combine = geomean(max.(ratios, 100))
     own_valid = filter(!isnan, own_ratios)
     mean_own = isempty(own_valid) ? NaN : geomean(own_valid)
-    ymax = max(mean_speedup + 10, mean_speedup_combine + 10, 150,
-               isempty(own_valid) ? 0 : maximum(own_valid) + 10)
+    ymax = max(mean_speedup + 10, mean_speedup_combine + 10, 150)
 
     bar!(p, idx, legend=false,
          xticks=(idx, labels), xrotation=90, xtickfont=font(5),
@@ -593,7 +592,20 @@ function plot_best_configs(all_configs, best_configs)
 
     # cuTENSOR with its own choice of algorithm, relative to the same 100%, and its geometric mean
     if !isempty(own_valid)
-        scatter!(p, idx, own_ratios, marker=:diamond, markersize=2.5, markerstrokewidth=0, color=:blue)
+        # where forced GETT is pathological, cuTENSOR's own choice can be 10x faster or more (TC14,
+        # 28, 30): such diamonds would squash the bars, so they go at the top edge as an upward
+        # triangle labelled with their value (bars above the top are cut off as before)
+        inside = [r <= ymax ? r : NaN for r in own_ratios]
+        above = [r > ymax ? r : NaN for r in own_ratios]
+        scatter!(p, idx, inside, marker=:diamond, markersize=2.5, markerstrokewidth=0, color=:blue)
+        if any(!isnan, above)
+            top = 0.97 * ymax
+            scatter!(p, idx, [isnan(r) ? NaN : top for r in above], marker=:utriangle, markersize=3,
+                     markerstrokewidth=0, color=:blue)
+            for (x, r) in zip(idx, above)
+                isnan(r) || annotate!(p, x, top, text("$(round(Int, r))%  ", 4, rotation=90, :right, color=:blue))
+            end
+        end
         hline!([mean_own], color=:blue, linestyle=:dot)
         annotate!(p, max(1, length(idx) ÷ 2), mean_own + text_margin, text("cuTENSOR, own choice (diamonds), GM: $(round(Int, mean_own))%", 7, rotation=0, :left, :bottom, color=:blue))
     end
