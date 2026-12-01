@@ -822,9 +822,13 @@ function main()
                     [Inf], String[]
                 end
 
+                # free this problem's tensors, and cuTENSOR's plans and workspaces (unreachable
+                # now that measure_baseline has returned), before the next problem
                 for arr in data
                     CUDA.unsafe_free!(arr)
                 end
+                GC.gc(true)
+                CUDA.reclaim()
 
                 minimum(gett_times), minimum(own_times),
                 Dict("times" => gett_times, "kernels" => gett_kernels,
