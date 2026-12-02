@@ -1006,15 +1006,6 @@ function main()
     kernel_cache_run = KERNEL_CACHE_CLEANUP ?
         joinpath(get_scratch!(GemmKernels, "matmul_cache"), "run-$(getpid())-$(round(Int, time()))") : nothing
     kernel_cache_run === nothing || atexit(() -> rm(kernel_cache_run; recursive=true, force=true))
-    # The reference results (the output of every TC, tens to hundreds of MB each) are only
-    # needed during this run: delete them when it ends, also after an error or Ctrl-C. Until
-    # 2 December they stayed, and every run added another 48 to this scratch folder in the
-    # Julia depot (shared by all clones and worktrees).
-    atexit() do
-        for path in values(reference_results)
-            rm(path; force=true)
-        end
-    end
     let
         worker = addworkers(1; tag="baseline")[1]
         @showprogress desc="Measuring baselines:" for problem in problems
