@@ -402,10 +402,20 @@ end
 # itself, with SIGKILL. A worker busy compiling or running a kernel does not handle rmprocs's
 # request to exit, and rmprocs then waits 15 s before sending SIGQUIT and another 15 s before
 # SIGKILL, during which the task that called it waits too.
+# The worker is first marked as being removed, as rmprocs does: Distributed then removes it
+# quietly when its connection closes, instead of printing "Worker N terminated." and an
+# "UNHANDLED TASK ERROR: EOFError" with a stack trace, as for a worker that died by itself
+# (which it still does for those).
 function kill_worker(worker)
     kill_children(worker)
     try
-        ospid = Distributed.worker_from_id(worker).config.ospid
+        w = Distributed.worker_from_id(worker)
+        try
+            Distributed.set_worker_state(w, Distributed.W_TERMINATING)
+        catch err
+            @warn "Could not mark worker $worker as being removed: $(sprint(showerror, err))"
+        end
+        ospid = w.config.ospid
         ospid === nothing || run(ignorestatus(`kill -KILL $ospid`))
     catch
         # the worker is gone already
