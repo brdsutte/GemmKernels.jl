@@ -142,8 +142,28 @@ const MAX_COMPILE_WORKERS = parse(Int, get(ENV, "GK_COMPILE_WORKERS", string(max
 # Retry configurations with these categories.
 const RETRY_STATUSSES = ["oom", "crashed_during_compile", "crashed_during_measure"]
 
-# When benchmarking the best configurations, how many candidates to consider.
-const BENCHMARK_CANDIDATES = 3
+# When benchmarking the best configurations, how many candidates to consider (per problem; more
+# candidates let phase 3, which measures them all under the same conditions, correct a ranking
+# that luck with the GPU clock decided, see GK_RANK).
+const BENCHMARK_CANDIDATES = parse(Int, get(ENV, "GK_BENCHMARK_CANDIDATES", "3"))
+
+# How configurations are ranked (GK_RANK):
+# - "time" (the default, as before): by their measured time.
+# - "cycles": by their measured time times the GPU's SM clock during the measurement (see
+#   sm_clock), i.e. by GPU clock cycles: the time they would take at one same clock. With
+#   unlocked clocks the clock varies between measurements, and the fastest times are mostly
+#   measurements that happened to run at a boost clock: on the RTX 2080 Ti (smoke test,
+#   2 December), 90% of the measurements ran at its base clock of 1350 MHz, yet all
+#   configurations within 10% of the best of TC1 and TC8 ran at 1755-1950 MHz, and phase 3
+#   (at 1350 MHz) measured TC8's best 1.39x slower than the sweep had (clock ratio 1.42). The
+#   conversion is nearly exact for compute-bound kernels, but over-corrects for memory-bound
+#   ones (memory runs on its own clock): TC1's best took 1.26x longer at 1350 than at 1935 MHz,
+#   for a clock ratio of 1.43. Ranking applies to the best time so far, the filters (slow
+#   compared to cuTENSOR, and GK_FILTER=events) and the choice of candidates for phase 3; the
+#   times stored and reported stay the measured times. Times are normalized to the GPU's
+#   maximum SM clock. With locked clocks, both rankings are the same.
+const RANK = get(ENV, "GK_RANK", "time")
+RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
 
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
@@ -462,12 +482,16 @@ function sm_clock()
     end
 end
 
+# a time normalized to the reference clock `ref` (see GK_RANK); unchanged without a reference
+# (ranking by time) or without a clock
+normalize_time(t, clock, ref) = (isnan(ref) || isnan(clock)) ? t : t * clock / ref
+
 # the SM clock of the fastest of a series of measurements
 clock_of_best(times, clocks) = length(clocks) == length(times) && !isempty(times) ? clocks[argmin(times)] : NaN
 
 # take time measurements; also returns the SM clock after every measurement (see sm_clock)
 function measure_config(problem, config, max_time, filter = "profiler", verify_all = false,
-                        reference_path = nothing)
+                        reference_path = nothing, ref_clock = NaN)
     @info "Measuring $(repr_row(config))"
     state = prepared_state[]
     @assert state !== nothing
@@ -533,24 +557,27 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         synchronize()
     end
 
-    # first measurement: check if the configuration is even worth measuring
+    # first measurement: check if the configuration is even worth measuring; with a reference
+    # clock (GK_RANK=cycles), on times normalized to it, and the event time returned is too
     measurements = Float64[]
     clocks = Float64[]
     event_time = nothing
+    event_raw = nothing
     filtering = measuring = 0.0
     if filter in ("events", "check")
         # with CUDA events (see GK_FILTER), the faster of two runs; not part of the
         # measurements, which come from the profiler only
         filtering = @elapsed begin
-            event_time = min(CUDA.@elapsed(execute(problem, data...; args...)),
-                             CUDA.@elapsed(execute(problem, data...; args...)))
+            event_raw = min(CUDA.@elapsed(execute(problem, data...; args...)),
+                            CUDA.@elapsed(execute(problem, data...; args...)))
         end
         event_clock = sm_clock()
+        event_time = normalize_time(event_raw, event_clock, ref_clock)
     end
     if filter == "events"
         if event_time > max_time
             @info "Configuration is too slow: $(prettytime(event_time)) (events) > $(prettytime(max_time))"
-            return "slow", [event_time], slow_result(), (; filtering), event_time, [event_clock]
+            return "slow", [event_raw], slow_result(), (; filtering), event_time, [event_clock]
         end
     else
         measuring = @elapsed begin
@@ -559,10 +586,10 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         end
         push!(measurements, cur_time)
         push!(clocks, sm_clock())
-        if cur_time > max_time
+        if normalize_time(cur_time, last(clocks), ref_clock) > max_time
             @info "Configuration is too slow"
-            event_time === nothing ||
-                @info "Filter check: events $(event_time) s, profiler $(cur_time) s, ratio $(event_time / cur_time) (slow, one profiler measurement)"
+            event_raw === nothing ||
+                @info "Filter check: events $(event_raw) s, profiler $(cur_time) s, ratio $(event_raw / cur_time) (slow, one profiler measurement)"
             return "slow", measurements, slow_result(), (; filtering, measuring), event_time, clocks
         end
     end
@@ -599,9 +626,9 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
 
     verifying = @elapsed result = verify_here(result)
     @info "Measured $(prettytime(minimum(measurements))) in $(length(measurements)) measurements"
-    if event_time !== nothing
+    if event_raw !== nothing
         # the evidence that the events filter is safe: events vs profiler, per configuration
-        @info "Filter check: events $(event_time) s, profiler $(minimum(measurements)) s, ratio $(event_time / minimum(measurements))"
+        @info "Filter check: events $(event_raw) s, profiler $(minimum(measurements)) s, ratio $(event_raw / minimum(measurements))"
     end
     return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying, verifying), event_time, clocks
 end
@@ -728,7 +755,15 @@ function benchmark_configs(all_configs)
     for problem in problems
         configs = select_configs(all_configs, problem)
         configs ===  nothing && continue
-        append!(candidate_configs, first(sort(configs, :time), BENCHMARK_CANDIDATES))
+        # by time, or by cycles (see GK_RANK; a configuration without a clock counts at the
+        # median clock)
+        key = if RANK == "cycles" && hasproperty(configs, :sm_clock) && any(!isnan, configs.sm_clock)
+            median_clock = median(filter(!isnan, configs.sm_clock))
+            [t * (isnan(c) ? median_clock : c) for (t, c) in zip(configs.time, configs.sm_clock)]
+        else
+            configs.time
+        end
+        append!(candidate_configs, configs[first(sortperm(key), BENCHMARK_CANDIDATES), :])
     end
 
     # get rid of the old time measurements (and the clocks they ran at)
@@ -1111,6 +1146,28 @@ function main()
     # The model-guided search order needs the GPU's properties, which it can only query now.
     STRATEGY == "model" && model_gpu()
 
+    # Ranking by cycles (GK_RANK=cycles): times are normalized to the GPU's maximum SM clock,
+    # cuTENSOR's target time included (the fastest of its measurements, each at its own clock;
+    # with GK_TARGET_PERFS, whose times come without clocks, as given)
+    ref_clock = NaN
+    if RANK == "cycles"
+        ref_clock = Float64(NVML.max_clock_info(nvml_dev).sm)
+        @info "Ranking configurations by cycles: times normalized to the maximum SM clock of $(ref_clock) MHz"
+        println("Ranking configurations by cycles: times normalized to the maximum SM clock of $(ref_clock) MHz")
+    end
+    ranked_targets = Dict()
+    for problem in problems
+        bd = get(baseline_data, "$problem", nothing)
+        ranked_targets[problem] =
+            if RANK == "cycles" && TARGET_PERF_FILE === "" && bd !== nothing && haskey(bd, "clocks")
+                minimum(normalize_time.(bd["times"], bd["clocks"], ref_clock))
+            else
+                baseline_performances[problem]
+            end
+    end
+    # a configuration's time as it is ranked
+    ranked_time(config) = normalize_time(config.time, config.sm_clock, ref_clock)
+
     # Get rid of the CUDA context on the master process
     # NOTE: don't use CUDA API's after this point!
     CUDA.device_reset!()
@@ -1229,14 +1286,16 @@ function main()
         num_measurement_workers_started = 0
 
         # See if there's anything we need to do
-        best_time = minimum(filter(:status => ==("success"), configs, view=true).time; init=Inf)
+        best_time = minimum(ranked_time, eachrow(filter(:status => ==("success"), configs, view=true)); init=Inf)
         # for the events filter (GK_FILTER=events): the event time of the best configuration
         # measured in this run, and that configuration's (profiler) time
         best_event_time = Ref(Inf)
         best_event_config_time = Ref(Inf)
-        target_time = baseline_performances[problem]
-        println(" - target time: $(prettytime(target_time)) (cuTENSOR with GETT forced; " *
-                "with its own choice of algorithm: $(prettytime(baseline_own_performances[problem])))")
+        # (with GK_RANK=cycles, target and best times are normalized to the maximum clock)
+        target_time = ranked_targets[problem]
+        println(" - target time: $(prettytime(baseline_performances[problem])) (cuTENSOR with GETT forced; " *
+                "with its own choice of algorithm: $(prettytime(baseline_own_performances[problem])))" *
+                (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : ""))
         if best_time != Inf
             perf_percentage = round(100 * target_time / best_time; digits=2)
             println(" - best time so far: $(prettytime(best_time)) ($perf_percentage%)")
@@ -1677,7 +1736,7 @@ function main()
                                 FILTER == "events" && (max_time = min(max_time, FILTER_FACTOR * best_event_time[]))
                                 measuring, (status, measurements, result, times, event_time, clocks) = @something(
                                     remotecall_until(measure_config, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all",
-                                                     reference_results[problem]),
+                                                     reference_results[problem], ref_clock),
                                     error("Time-out measuring configuration")
                                 )
                                 worker_elapsed += measuring
@@ -1716,8 +1775,8 @@ function main()
 
                                 config.status = status
                                 # the event time of the best configuration so far (see GK_FILTER)
-                                if status == "success" && event_time !== nothing && config.time < best_event_config_time[]
-                                    best_event_config_time[] = config.time
+                                if status == "success" && event_time !== nothing && ranked_time(config) < best_event_config_time[]
+                                    best_event_config_time[] = ranked_time(config)
                                     best_event_time[] = event_time
                                 end
                             catch err
@@ -1775,7 +1834,7 @@ function main()
 
                             # Update configuration
                             if config.status == "success"
-                                best_time = min(best_time, config.time)
+                                best_time = min(best_time, ranked_time(config))
                             end
                             @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
                         end
