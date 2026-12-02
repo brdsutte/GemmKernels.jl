@@ -2118,7 +2118,9 @@ function main()
                             finish!(p)
                             "found a configuration that beats the baseline"
                         elseif (time() - sweep_start) > time_limits[problem]
-                            cancel(p)
+                            # (not ProgressMeter's default "Aborted before all tasks were
+                            # completed" in red: stopping at the time limit is the normal end)
+                            cancel(p, "Time limit reached after $nfinished of $njobs configurations", :normal)
                             "reached time limit"
                         else
                             nothing
