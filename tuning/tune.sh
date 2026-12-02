@@ -101,13 +101,15 @@ fi
 
 # set-up GPUs
 if [[ "$SUDO_CLOCKS" == "1" ]]; then
-    # as setup.sh, with the clocks chosen and checked without root
+    # as setup.sh, with the clocks chosen and checked without root (reading nvidia-smi's lists
+    # to the end: with pipefail, a reader that stops early, like grep -q or head, makes
+    # nvidia-smi or sort fail on writing the rest)
     max_clock() {
-        nvidia-smi -i $GPU_ID --query-supported-clocks=$1 --format=csv,noheader,nounits | sort -rn | head -1 | tr -d ' '
+        nvidia-smi -i $GPU_ID --query-supported-clocks=$1 --format=csv,noheader,nounits | sort -rn | awk 'NR == 1' | tr -d ' '
     }
     if [[ "$GPU_CLOCK" == "-1" ]]; then GPU_CLOCK=$(max_clock graphics); fi
     if [[ "$MEM_CLOCK" == "-1" ]]; then MEM_CLOCK=$(max_clock memory); fi
-    if ! nvidia-smi -i $GPU_ID --query-supported-clocks=graphics,memory --format=csv | grep -qF "$GPU_CLOCK MHz, $MEM_CLOCK MHz"; then
+    if ! nvidia-smi -i $GPU_ID --query-supported-clocks=graphics,memory --format=csv | grep -F "$GPU_CLOCK MHz, $MEM_CLOCK MHz" >/dev/null; then
         echo "Unsupported combination of clock speeds: $GPU_CLOCK MHz (GPU) / $MEM_CLOCK MHz (memory)."
         exit 1
     fi
