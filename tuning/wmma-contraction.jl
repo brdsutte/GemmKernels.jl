@@ -12,7 +12,10 @@ const accumulate_type = Float32
 
 const zero_c = true
 
-config_path = joinpath(@__DIR__, "../test/benchmark-suite.json")
+# GK_SUITE: another list of contractions in the format of test/benchmark-suite.json (the TCCG
+# suite, the default), e.g. variants of TCCG contractions with an operand stored in another mode
+# order (tuning/permute-trial.jl). GK_PROBLEMS then counts in that list.
+config_path = get(ENV, "GK_SUITE", joinpath(@__DIR__, "../test/benchmark-suite.json"))
 fp = open(config_path, "r")
 const jsonData = JSON.parse(read(fp, String))
 
