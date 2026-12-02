@@ -385,7 +385,27 @@ function kill_children(worker)
     end
 end
 
-# take time measurements
+# The GPU's SM clock, in MHz (NaN if NVML cannot tell), read right after every profiled run in
+# all three phases. With unlocked clocks, GeForce cards ran the same kernel at two clock levels
+# (times of our kernels and of cuTENSOR alike varied by up to 1.4x between runs, December 2026);
+# the clock tells which level a measurement ran at.
+const NVML_DEVICE = Ref{Any}(nothing)
+function sm_clock()
+    try
+        dev = NVML_DEVICE[]
+        if dev === nothing
+            dev = NVML_DEVICE[] = NVML.Device(parent_uuid(device()))
+        end
+        return Float64(get(NVML.clock_info(dev), :sm, NaN))
+    catch
+        return NaN
+    end
+end
+
+# the SM clock of the fastest of a series of measurements
+clock_of_best(times, clocks) = length(clocks) == length(times) && !isempty(times) ? clocks[argmin(times)] : NaN
+
+# take time measurements; also returns the SM clock after every measurement (see sm_clock)
 function measure_config(problem, config, max_time, filter = "profiler", verify_all = false,
                         reference_path = nothing)
     @info "Measuring $(repr_row(config))"
@@ -425,12 +445,12 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             # determine the cause of the error
             if isa(err, GemmKernels.ConfigError)
                 @warn "Configuration is invalid\n$log"
-                return "config_error_during_measure", Float64[], nothing, (), nothing
+                return "config_error_during_measure", Float64[], nothing, (), nothing, Float64[]
             end
 
             log *= sprint(Base.show_backtrace, catch_backtrace())
             @error "Unknown error\n$log"
-            return "unknown_error_during_measure", Float64[], nothing, (), nothing
+            return "unknown_error_during_measure", Float64[], nothing, (), nothing, Float64[]
         end
 
         # A configuration whose first run (which also loads the kernel) takes seconds is
@@ -439,7 +459,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # (about 10 s per run, against 2 ms for the best).
         if first_run > max(2.0, 10 * max_time)
             @info "Configuration is far too slow: first run $(prettytime(first_run))"
-            return "slow", [first_run], slow_result(), (; warmup = first_run), nothing
+            return "slow", [first_run], slow_result(), (; warmup = first_run), nothing, [sm_clock()]
         end
 
         # compile every other GPU kernel this function launches *before* the first
@@ -455,6 +475,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
 
     # first measurement: check if the configuration is even worth measuring
     measurements = Float64[]
+    clocks = Float64[]
     event_time = nothing
     filtering = measuring = 0.0
     if filter in ("events", "check")
@@ -464,11 +485,12 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             event_time = min(CUDA.@elapsed(execute(problem, data...; args...)),
                              CUDA.@elapsed(execute(problem, data...; args...)))
         end
+        event_clock = sm_clock()
     end
     if filter == "events"
         if event_time > max_time
             @info "Configuration is too slow: $(prettytime(event_time)) (events) > $(prettytime(max_time))"
-            return "slow", [event_time], slow_result(), (; filtering), event_time
+            return "slow", [event_time], slow_result(), (; filtering), event_time, [event_clock]
         end
     else
         measuring = @elapsed begin
@@ -476,11 +498,12 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             cur_time = device_time(prof)
         end
         push!(measurements, cur_time)
+        push!(clocks, sm_clock())
         if cur_time > max_time
             @info "Configuration is too slow"
             event_time === nothing ||
                 @info "Filter check: events $(event_time) s, profiler $(cur_time) s, ratio $(event_time / cur_time) (slow, one profiler measurement)"
-            return "slow", measurements, slow_result(), (; filtering, measuring), event_time
+            return "slow", measurements, slow_result(), (; filtering, measuring), event_time, clocks
         end
     end
 
@@ -496,6 +519,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         end
         cur_time = device_time(prof)
         push!(measurements, cur_time)
+        push!(clocks, sm_clock())
     end
     copying = @elapsed begin
         # NOTE: we adapt, since the result may be a non-contiguous view,
@@ -509,6 +533,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             prof = CUDA.@profile concurrent=false execute(problem, data...; args...)
             cur_time = device_time(prof)
             push!(measurements, cur_time)
+            push!(clocks, sm_clock())
         end
     end
 
@@ -518,7 +543,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # the evidence that the events filter is safe: events vs profiler, per configuration
         @info "Filter check: events $(event_time) s, profiler $(minimum(measurements)) s, ratio $(event_time / minimum(measurements))"
     end
-    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying, verifying), event_time
+    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying, verifying), event_time, clocks
 end
 
 function get_MNK(extents, modes)
@@ -551,12 +576,13 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     # on a warmer GPU; with unlocked clocks a GeForce card then boosts less, and our
     # configurations (measured after cuTENSOR) came out 11% slower than during the sweep on
     # median, up to 42% (RTX 2080 Ti, 1 December).
-    variants = []   # (; kind, config, run, times)
+    variants = []   # (; kind, config, run, times, clocks)
 
     # Override baseline in plot.
     TARGET_PERF_FILE = get(ENV, "GK_TARGET_PERFS", "")
     @assert (TARGET_PERF_FILE === "") || isfile(TARGET_PERF_FILE)
     baseline_times = Float64[]
+    baseline_clocks = Float64[]     # the SM clock after every run (see sm_clock)
     if TARGET_PERF_FILE !== ""
         println("! Using reference times from old run instead of cuTENSOR times as baseline.")
         best_configs_reference = open(TARGET_PERF_FILE) do io
@@ -568,23 +594,25 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         push!(baseline_times, best_configs_reference_times[problem_idx])
     else
         gett_args = prepare_baseline(problem, data...; algo = :gett)
-        push!(variants, (; kind = :gett, config = nothing, times = baseline_times,
+        push!(variants, (; kind = :gett, config = nothing, times = baseline_times, clocks = baseline_clocks,
                            run = () -> execute_baseline(problem, data...; gett_args...)))
     end
     baseline_own_times = Float64[]
+    baseline_own_clocks = Float64[]
     try
         own_args = prepare_baseline(problem, data...; algo = :default)
         execute_baseline(problem, data...; own_args...)
-        push!(variants, (; kind = :own, config = nothing, times = baseline_own_times,
+        push!(variants, (; kind = :own, config = nothing, times = baseline_own_times, clocks = baseline_own_clocks,
                            run = () -> execute_baseline(problem, data...; own_args...)))
     catch err
         @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
         append!(baseline_own_times, fill(Inf, BENCHMARK_SAMPLES))
+        append!(baseline_own_clocks, fill(NaN, BENCHMARK_SAMPLES))
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         params = create_params(config)
         args = prepare(problem, data...; params...)
-        push!(variants, (; kind = :ours, config, times = Float64[],
+        push!(variants, (; kind = :ours, config, times = Float64[], clocks = Float64[],
                            run = () -> execute(problem, data...; args...)))
     end
 
@@ -601,6 +629,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         wait_if_throttling()
         prof = CUDA.@profile concurrent=false v.run()
         push!(v.times, device_time(prof))
+        push!(v.clocks, sm_clock())
         next!(p)
     end
 
@@ -608,7 +637,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     best_config = nothing
     for v in variants
         v.kind == :ours || continue
-        config, times = v.config, v.times
+        config, times, clocks = v.config, v.times, v.clocks
         if best_config === nothing || minimum(times) < minimum(best_config.gemmkernels_times)
             padded_extents = Configs.pad_extents(problem.extents, problem.modes, (M = config.BLOCK_M, N = config.BLOCK_N, K = config.BLOCK_K))
 
@@ -616,6 +645,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             padded_MNK = get_MNK(padded_extents, problem.modes)
 
             best_config = (; gemmkernels_times = times,
+                             gemmkernels_clocks = clocks,
                              padded_extents = collect(padded_extents),
                              unpadded_MNK = unpadded_MNK,
                              padded_MNK = padded_MNK,
@@ -623,7 +653,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         end
     end
 
-    return baseline_times, baseline_own_times, best_config
+    return baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks
 end
 
 function benchmark_configs(all_configs)
@@ -641,9 +671,10 @@ function benchmark_configs(all_configs)
         append!(candidate_configs, first(sort(configs, :time), BENCHMARK_CANDIDATES))
     end
 
-    # get rid of the old time measurements
-    select!(all_configs, Not(:time))
-    select!(candidate_configs, Not(:time))
+    # get rid of the old time measurements (and the clocks they ran at)
+    old = intersect(["time", "sm_clock"], names(all_configs))
+    select!(all_configs, Not(old))
+    select!(candidate_configs, Not(old))
 
     # benchmark
     nbenchmarks = size(candidate_configs, 1) + 2 * size(problems, 1)
@@ -651,8 +682,11 @@ function benchmark_configs(all_configs)
     best_configs = similar(all_configs, 0)
 
     best_configs.gemmkernels_times = Vector{Float64}[]
+    best_configs.gemmkernels_clocks = Vector{Float64}[]   # SM clock after every run (see sm_clock)
     best_configs.baseline_times = Vector{Float64}[]       # cuTENSOR, GETT forced
     best_configs.baseline_own_times = Vector{Float64}[]   # cuTENSOR, its own choice of algorithm
+    best_configs.baseline_clocks = Vector{Float64}[]
+    best_configs.baseline_own_clocks = Vector{Float64}[]
     best_configs.padded_extents = Vector{Int}[]
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
@@ -662,11 +696,12 @@ function benchmark_configs(all_configs)
 
         data = allocate_data(problem)
 
-        baseline_times, baseline_own_times, best_config =
+        baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks =
             benchmark_problem(problem, problem_idx, data, candidate_configs, p)
 
         if best_config !== nothing
-            best_config = (; baseline_times, baseline_own_times, best_config...)
+            best_config = (; baseline_times, baseline_own_times, baseline_clocks, baseline_own_clocks,
+                             best_config...)
             push!(best_configs, best_config)
         end
 
@@ -803,23 +838,25 @@ function main()
                     # measure, with a pause before every run so that the GPU stays cool, as in
                     # phase 3 and during the sweep
                     measurements = []
+                    clocks = Float64[]     # the SM clock after every measurement (see sm_clock)
                     while need_more_measurements(measurements)
                         sleep(BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(measurements) ? 0.0 : last(measurements)))
                         wait_if_throttling()
                         prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
                         cur_time = device_time(prof)
                         push!(measurements, cur_time)
+                        push!(clocks, sm_clock())
                     end
 
                     prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
-                    measurements, unique(prof.device.name)
+                    measurements, unique(prof.device.name), clocks
                 end
-                gett_times, gett_kernels = measure_baseline(:gett)
-                own_times, own_kernels = try
+                gett_times, gett_kernels, gett_clocks = measure_baseline(:gett)
+                own_times, own_kernels, own_clocks = try
                     measure_baseline(:default)
                 catch err
                     @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
-                    [Inf], String[]
+                    [Inf], String[], [NaN]
                 end
 
                 # free this problem's tensors, and cuTENSOR's plans and workspaces (unreachable
@@ -831,14 +868,17 @@ function main()
                 CUDA.reclaim()
 
                 minimum(gett_times), minimum(own_times),
-                Dict("times" => gett_times, "kernels" => gett_kernels,
-                     "own_times" => own_times, "own_kernels" => own_kernels)
+                Dict("times" => gett_times, "kernels" => gett_kernels, "clocks" => gett_clocks,
+                     "own_times" => own_times, "own_kernels" => own_kernels, "own_clocks" => own_clocks)
             end
             @assert isfile(path)
             reference_results[problem] = path
-            @info "cuTENSOR on $problem: $(prettytime(baseline_performances[problem])) with GETT forced, " *
+            bd = baseline_data["$problem"]
+            @info "cuTENSOR on $problem: $(prettytime(baseline_performances[problem])) with GETT forced " *
+                  "(at $(clock_of_best(bd["times"], bd["clocks"])) MHz), " *
                   "$(prettytime(baseline_own_performances[problem])) with its own choice " *
-                  "($(join(baseline_data["$problem"]["own_kernels"], ", ")))"
+                  "(at $(clock_of_best(bd["own_times"], bd["own_clocks"])) MHz; " *
+                  "$(join(bd["own_kernels"], ", ")))"
         end
         try
             rmprocs(worker; waitfor=30)
@@ -934,15 +974,21 @@ function main()
             mv(config_path, "$(config_path).broken-$(Dates.format(now(), "yyyymmddHHMM"))")
         end
 
-        # Reorder the status, time, and found_after columns.
-        select!(all_configs, Not(["found_after", "status", "time"]), "status", "time", "found_after")
+        # configurations from before tune.jl recorded the SM clock (see sm_clock): unknown
+        "sm_clock" in names(all_configs) || (all_configs.sm_clock = fill(NaN, nrow(all_configs)))
+
+        # Reorder the status, time, found_after and sm_clock columns.
+        select!(all_configs, Not(["found_after", "status", "time", "sm_clock"]), "status", "time", "found_after", "sm_clock")
 
         # Convert found_after data.
         all_configs[!, :found_after] = Float64.(all_configs[!, :found_after])
+        all_configs[!, :sm_clock] = Float64.(all_configs[!, :sm_clock])
     else
         all_configs.status = String[]
         all_configs.time = Float64[]
         all_configs.found_after = Float64[]
+        # the SM clock (MHz) right after the configuration's fastest measurement (see sm_clock)
+        all_configs.sm_clock = Float64[]
     end
     function checkpoint()
         temp_path = "$(config_path).$(getpid())"
@@ -1148,8 +1194,8 @@ function main()
             end
 
             # Functionality to quickly detect already seen configurations, by hashing
-            # all columns except the status/time/found_after ones added by the tuning script.
-            problem_cols = Symbol.(filter(!in(["status", "time", "found_after"]), names(all_configs)))
+            # all columns except the status/time/found_after/sm_clock ones added by the tuning script.
+            problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock"]), names(all_configs)))
             hash_config(config) = hash(((getproperty(config, col) for col in problem_cols)...,))
             seen_configs = Set(hash_config.(eachrow(configs)))
 
@@ -1186,7 +1232,7 @@ function main()
                         try
                             # only process new configurations
                             if !in(hash_config(config), seen_configs)
-                                push!(all_configs, (config..., "pending", Inf, -Inf))
+                                push!(all_configs, (config..., "pending", Inf, -Inf, NaN))
                                 i = size(all_configs, 1)
                                 # reject what is certain to fail here, without a worker
                                 prechecked = precheck_config(config; max_shmem)
@@ -1362,7 +1408,7 @@ function main()
                                 # time for kernels under 50 us in the 28 November sweep, but within
                                 # 1.3x of each other for configurations within 10% of the best)
                                 FILTER == "events" && (max_time = min(max_time, FILTER_FACTOR * best_event_time[]))
-                                measuring, (status, measurements, result, times, event_time) = @something(
+                                measuring, (status, measurements, result, times, event_time, clocks) = @something(
                                     remotecall_until(measure_config, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all",
                                                      reference_results[problem]),
                                     error("Time-out measuring configuration")
@@ -1373,6 +1419,7 @@ function main()
                                     note_time(measurement_times_worker, k, v)
                                 end
                                 config.time = minimum(measurements; init=Inf)
+                                config.sm_clock = clock_of_best(measurements, clocks)
                                 wait_t1 = time(); note_time(measurement_times_master, :wait_for_worker_measuring, wait_t1 - wait_t0); wait_t0 = wait_t1
 
                                 if status != "success" && !(status == "slow" && result !== nothing)
