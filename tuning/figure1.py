@@ -109,6 +109,8 @@ def main():
     ap.add_argument("--out", default="figure1")
     ap.add_argument("--width", type=float, default=None, help="figure width in inches")
     ap.add_argument("--height", type=float, default=3.0, help="figure height in inches")
+    ap.add_argument("--ylim", type=float, nargs=2, metavar=("LOW", "HIGH"), default=None,
+                    help="y-axis range in %% (default: fitted to the data; the paper used about 9 1500)")
     args = ap.parse_args()
 
     frames, labels = [], []
@@ -153,11 +155,14 @@ def main():
 
     ax.set_xlabel("")
     ax.set_ylabel("Performance relative to cuTENSOR", fontsize=7)
-    ax.yaxis.set_major_locator(mticker.FixedLocator([0.1, 0.2, 0.5, 1, 2, 5, 10]))
+    ax.yaxis.set_major_locator(mticker.FixedLocator([0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50]))
     ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda y, _: f"{100 * y:.0f}%"))
     ax.yaxis.set_minor_locator(mticker.NullLocator())
     low, high = data.rel.min(), data.rel.max()
-    ax.set_ylim(min(0.09, low / 1.3), max(11, high * 1.3))
+    if args.ylim:
+        ax.set_ylim(args.ylim[0] / 100, args.ylim[1] / 100)
+    else:
+        ax.set_ylim(min(0.45, low / 1.3), max(5.5, high * 1.3))
     ax.set_xlim(-0.6, len(labels) - 0.4)
     ax.tick_params(labelsize=6)
     ax.grid(axis="y", color="white", linewidth=0.8)
