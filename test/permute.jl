@@ -1,0 +1,119 @@
+using CUDA
+using GemmKernels
+using GemmKernels.Tensors
+
+isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
+
+# ALGO_TGETT: A and/or B permuted into GEMM order (Tensors.permute_tensor!) before the GETT
+# kernel, the configs' PERMUTE = "A", "B" or "AB".
+
+@testset "Permuted operands (ALGO_TGETT)" begin
+    @testcase "gemm_order" begin
+        # TCCG TC14, ab-cad-dcb: A (c, a, d) -> (a, c, d), B (d, c, b) -> (c, d, b)
+        @test Tensors.gemm_order([3, 1, 4], [4, 3, 2], [1, 2]) == ([1, 3, 4], [3, 4, 2])
+        # TCCG TC28, abcd-eafb-fdec
+        @test Tensors.gemm_order([5, 1, 6, 2], [6, 4, 5, 3], [1, 2, 3, 4]) == ([1, 2, 5, 6], [5, 6, 3, 4])
+        @test Tensors.gemm_order(['m', 'k'], ['k', 'n'], ['m', 'n']) == (['m', 'k'], ['k', 'n'])
+    end
+
+    if CUDA.functional()
+        @testcase "permute_tensor! $(size) $perm" for (size, perm) in [
+                ((5, 7), (2, 1)), ((40, 33, 3), (2, 1, 3)), ((40, 33, 3), (1, 3, 2)),
+                ((72, 24, 16, 8), (2, 4, 1, 3)), ((9, 8, 7, 6), (3, 1, 4, 2)),
+                ((6, 5, 4, 3, 2), (5, 4, 3, 2, 1)), ((33, 2, 70), (3, 1, 2)),
+                ((4, 3, 5, 2, 3, 2), (2, 4, 6, 1, 3, 5)), ((7, 6, 5), (1, 2, 3)),
+                ((312, 64, 40), (2, 1, 3))]
+            src = CUDA.rand(Float16, size)
+            dst = CuArray{Float16}(undef, ntuple(i -> size[perm[i]], length(perm)))
+            Tensors.permute_tensor!(dst, src, perm)
+            @test Array(dst) == permutedims(Array(src), perm)
+            # a contiguous view of a larger buffer, as the tuner's padded tensors
+            buffer = CUDA.rand(Float16, prod(size) + 100)
+            view_src = reshape(view(buffer, 1:prod(size)), size)
+            Tensors.permute_tensor!(dst, view_src, perm)
+            @test Array(dst) == permutedims(Array(view_src), perm)
+        end
+
+        @testcase "permute_tensor! rejects wrong arguments" begin
+            src = CUDA.rand(Float16, 4, 6)
+            @test_throws ArgumentError Tensors.permute_tensor!(CuArray{Float16}(undef, 6, 4), src, (1, 1))
+            @test_throws DimensionMismatch Tensors.permute_tensor!(CuArray{Float16}(undef, 4, 6), src, (2, 1))
+        end
+
+        kernels = Any[Kernel.matmul_singlestage, Kernel.matmul_pipelined]
+        capability(device()) ≥ v"8.0" && push!(kernels, Kernel.matmul_pipelined_async(3))
+
+        run_contraction(problem, params) = begin
+            data = allocate_data(problem)
+            initialize_data(problem, data...)
+            reference = Array(calculate_reference(problem, data...))
+            args = try
+                prepare(problem, data...; params...)
+            finally
+                GemmKernels.Tensors.OVERRIDE_do_override = false
+            end
+            initialize_data(problem, data...; params...)
+            # twice: the second run reuses the plan's buffers
+            execute(problem, data...; args...)
+            result = Array(execute(problem, data...; args...))
+            verify(problem, reference, result)
+        end
+
+        # (name, extents, PERM_M, PERM_N, PERM_K in the GEMM order of the permuted operands):
+        # the patterns of TCCG TC14 (both operands with a contracted stride-1 mode, in different
+        # orders), TC20 (M and K modes interleaved in A, N and K in B) and TC28, with small
+        # extents (multiples of 8, as the GETT layouts' vectorised copies need)
+        contractions = [("1.2-3.1.4-4.3.2", [64, 48, 32, 24], [1], [2], [3, 4]),
+                        ("1.2.3.4-1.5.2.6-4.6.3.5", [24, 24, 24, 24, 16, 16], [1, 2], [3, 4], [5, 6]),
+                        ("1.2.3.4-5.1.6.2-6.4.5.3", [16, 24, 16, 24, 16, 24], [1, 2], [3, 4], [5, 6])]
+
+        @testcase "$name, PERMUTE = $permute, $kernel, $edge" for (name, extents, PERM_M, PERM_N, PERM_K) in contractions,
+                                                                  permute in ["A", "B", "AB"],
+                                                                  kernel in kernels, edge in ["pad", "partial"]
+            problem = WMMATensorContraction(; name, extents, data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel,
+                        is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
+                        PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity,
+                        EDGE = edge, PERMUTE = permute)
+            @test run_contraction(problem, params)
+        end
+
+        @testcase "PERMUTE with split-K and lean32 indexing" begin
+            problem = WMMATensorContraction(; name = "1.2-3.1.4-4.3.2", extents = [64, 48, 64, 32],
+                                              data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            for permute in ["A", "B", "AB"], split in [1, 4]
+                params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                            OP_M = 16, OP_N = 16, OP_K = 16, kernel = Kernel.matmul_singlestage,
+                            is_A_col_major = false, is_B_col_major = true, is_D_col_major = true,
+                            PERM_M = [1], PERM_N = [2], PERM_K = [3, 4], cta_swizzle = CTASwizzle.Identity,
+                            SPLIT_K = split, INDEXING = "lean32", PERMUTE = permute)
+                @test run_contraction(problem, params)
+            end
+        end
+
+        @testcase "the plan's arguments" begin
+            # modes 1 (M) and 2 (N): 64; modes 3 and 4 (K): 32
+            a = CUDA.rand(Float16, 32, 64, 32); b = CUDA.rand(Float16, 32, 32, 64)
+            c = CUDA.zeros(Float16, 64, 64); d = CUDA.zeros(Float16, 64, 64)
+            desc(x) = Tensors.TensorDescriptor(x)
+            plan(; kwargs...) = Tensors.ContractionPlan(1, a, desc(a), [3, 1, 4], b, desc(b), [4, 3, 2], 0,
+                                                        c, desc(c), [1, 2], d, desc(d), [1, 2];
+                                                        blockShape = (M = 64, N = 64, K = 32),
+                                                        accumulateType = Float32, kwargs...)
+            @test_throws ArgumentError plan(; permute = :A)              # needs ALGO_TGETT
+            @test_throws ArgumentError plan(; algo = Tensors.ALGO_TGETT, permute = :C)
+            p = plan(; algo = Tensors.ALGO_TGETT)                         # permute = :AB by default
+            @test p.permA == (2, 1, 3) && p.permB == (2, 1, 3)
+            @test p.desc.modeA == [1, 3, 4] && p.desc.modeB == [3, 4, 2]
+            @test p.desc.descA.extent == [64, 32, 32] && p.desc.descA.stride == [1, 64, 2048]
+            # executing it: D = A B over modes 3 and 4
+            Tensors.contraction!(p, 1, a, b, 0, c, d)
+            ref = reshape(permutedims(Array{Float32}(a), (2, 1, 3)), 64, :) *
+                  reshape(permutedims(Array{Float32}(b), (2, 1, 3)), :, 64)
+            @test isapprox(Array{Float32}(d), ref; rtol = 1e-2)
+        end
+    end
+end

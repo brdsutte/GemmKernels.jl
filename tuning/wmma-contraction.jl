@@ -59,6 +59,7 @@ function create_configs()
         SPLIT_K=Int[],
         INDEXING=String[],
         EDGE=String[],
+        PERMUTE=String[],
         ## layout
         is_A_col_major=Bool[],
         is_B_col_major=Bool[],
@@ -102,13 +103,18 @@ const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), '
 # output tile, in the accumulator type (Float32), for the largest padding (as sizeof(problem))
 # and the most parts; plus the counters, one Int32 per output tile of the smallest tile shape.
 function extra_gpu_memory(problem)
-    parts = maximum(split_k_values(problem))
-    parts == 1 && return 0
     D, A, B = problem.modes
     padded = Configs.pad_extents(problem.extents, problem.modes)
+    # pre-permuted operands: a buffer for each permuted one
+    permutes = permute_values(problem)
+    permuted = (any(v -> occursin('A', v), permutes) ? prod(padded[A]) : 0) +
+               (any(v -> occursin('B', v), permutes) ? prod(padded[B]) : 0)
+    extra = permuted * sizeof(Float16)
+    parts = maximum(split_k_values(problem))
+    parts == 1 && return extra
     M = prod(padded[m] for m in intersect(D, A); init = 1)
     N = prod(padded[n] for n in intersect(D, B); init = 1)
-    return parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
+    return extra + parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
 end
 
 function split_k_values(problem)
@@ -134,6 +140,18 @@ const INDEXING_VALUES = String.(strip.(split(get(ENV, "GK_INDEXING", "default,le
 # TC12 and TC13, which gain no tiles, 1-3% slower), so both are tuned (GK_EDGE; "pad"
 # restores the search space from before).
 const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial"), ',')))
+
+# Pre-permuted operands (the configurations' PERMUTE; ALGO_TGETT, see src/tensors/contraction.jl):
+# "none" (the GETT kernel reads A and B as they are), or "A", "B" or "AB": that operand is first
+# permuted into GEMM order by a kernel of its own, as cuTENSOR's TTGT does, and the measured time
+# includes the permutation. It pays off where the GETT kernel cannot copy an operand
+# contiguously: on TCCG TC14 and TC28, tuned on pre-permuted variants, our kernels plus the
+# permutation were 2.3-6.5 times faster than on the originals (RTX 2080 Ti and RTX 4070, 2
+# December 2026). Per problem, only the values that permute an operand not yet in GEMM order are
+# tried (ModelOrder.permute_options). GK_PERMUTE=none restores the search space from before.
+const PERMUTE_VALUES = String.(strip.(split(get(ENV, "GK_PERMUTE", "none,A,B,AB"), ',')))
+permute_values(problem) = ModelOrder.permute_options(ModelOrder.Problem(problem.name, collect(problem.extents)),
+                                                     PERMUTE_VALUES)
 
 # The order in which configurations are tried (GK_STRATEGY): "random" (the default: a random
 # permutation of the whole space), or "model" (first the configurations a cost model rates
@@ -162,7 +180,12 @@ function model_gpu()
                          regs_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
                          max_threads_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
                          max_blocks_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
-                         async = TUNE_ASYNC, max_tuple_splat = min(MAX_TUPLE_SPLAT, typemax(Int32)))
+                         async = TUNE_ASYNC, max_tuple_splat = min(MAX_TUPLE_SPLAT, typemax(Int32)),
+                         # DRAM bytes per SM cycle: 2 transfers per memory clock (the attribute
+                         # gives 10501 MHz for the RTX 4070's 504 GB/s), at the highest SM clock
+                         dram_bytes = 2 * attr(CUDA.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE) *
+                                      attr(CUDA.DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH) / 8 /
+                                      attr(CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE))
     MODEL_GPU[] = gpu
 end
 
@@ -193,7 +216,8 @@ function model_order(problem)
         t = @elapsed candidates = ModelOrder.ordered_candidates(
             problem.name, [problem.extents...];
             kernels = KERNEL_STRINGS, split_k_values = split_k_values(problem),
-            indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES, swizzles = SWIZZLES,
+            indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES,
+            permute_values = permute_values(problem), swizzles = SWIZZLES,
             gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
         @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
         (candidates, t)
@@ -243,6 +267,7 @@ function random_config_iterator(problem)
         split_k_values(problem),
         INDEXING_VALUES,
         EDGE_VALUES,
+        permute_values(problem),
 
         [false, true],
         [false, true],
@@ -268,6 +293,7 @@ function random_config_iterator(problem)
         SPLIT_K,
         INDEXING,
         EDGE,
+        PERMUTE,
 
         is_A_col_major,
         is_B_col_major,
@@ -279,7 +305,7 @@ function random_config_iterator(problem)
         cta_swizzle_str
     ) for (
         BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
-        (OP_M, OP_N, OP_K), kernel_str, SPLIT_K, INDEXING, EDGE, is_A_col_major,
+        (OP_M, OP_N, OP_K), kernel_str, SPLIT_K, INDEXING, EDGE, PERMUTE, is_A_col_major,
         is_B_col_major, is_D_col_major, PERM_M, PERM_N,
         PERM_K, cta_swizzle_str
     ) in param_product)
@@ -317,6 +343,7 @@ function precheck_config(config; max_shmem)
     SPLIT_K = hasproperty(config, :SPLIT_K) ? config.SPLIT_K : 1
     INDEXING = hasproperty(config, :INDEXING) ? config.INDEXING : "default"
     EDGE = hasproperty(config, :EDGE) ? config.EDGE : "pad"
+    PERMUTE = hasproperty(config, :PERMUTE) ? config.PERMUTE : "none"
     warps = WARPS_M * WARPS_N
     rejected = "config_error_during_prepare"
 
@@ -336,6 +363,8 @@ function precheck_config(config; max_shmem)
     # them: with partial edge tiles only K is (setUpGETTKernel also requires M and N to be
     # multiples of the copy tiles, which is left to the worker: in the TCCG suite they are)
     EDGE in ("pad", "partial") || return rejected
+    # ContractionPlan: known operands to permute (ALGO_TGETT)
+    PERMUTE in ("none", "A", "B", "AB") || return rejected
     multiples = Configs.padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE)
     # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
     if SPLIT_K != 1
@@ -425,6 +454,7 @@ function repr_row(row)
     hasproperty(row, :SPLIT_K) && row.SPLIT_K != 1 && print(io, ", split-K $(row.SPLIT_K)")
     hasproperty(row, :INDEXING) && row.INDEXING != "default" && print(io, ", $(row.INDEXING) indexing")
     hasproperty(row, :EDGE) && row.EDGE != "pad" && print(io, ", $(row.EDGE) edge")
+    hasproperty(row, :PERMUTE) && row.PERMUTE != "none" && print(io, ", $(row.PERMUTE) permuted")
     print(io, ")")
 
     return String(take!(io))
@@ -455,10 +485,13 @@ function create_params(row)
     # partial edge tiles instead of padding M and N (see EDGE_VALUES); configurations from
     # before that dimension have no EDGE column
     EDGE = hasproperty(row, :EDGE) ? row.EDGE : "pad"
+    # pre-permuted operands (see PERMUTE_VALUES); configurations from before that dimension have
+    # no PERMUTE column
+    PERMUTE = hasproperty(row, :PERMUTE) ? row.PERMUTE : "none"
 
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE)
+       INDEXING, EDGE, PERMUTE)
 end
 
 function kernel_string_to_function(str)
@@ -637,7 +670,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl

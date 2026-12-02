@@ -26,6 +26,9 @@ Base.@kwdef struct GPUInfo
     tensor_macs::Float64 = 256.0        # FP16 multiply-adds with FP32 accumulation
     global_bytes::Float64 = 14.0        # share of the L2 bandwidth
     shared_bytes::Float64 = 128.0
+    # bytes of DRAM bandwidth per SM-clock cycle for the whole GPU (RTX 6000 Ada: 960 GB/s at
+    # 2.5 GHz), for the permutations of pre-permuted operands (PERMUTE)
+    dram_bytes::Float64 = 384.0
 end
 
 const ada_6000 = GPUInfo()
@@ -87,6 +90,36 @@ function Problem(name::AbstractString, extents)
     Problem(String(name), collect(Int, extents), modes, intersect(D, A), intersect(D, B), intersect(A, B))
 end
 
+# Pre-permuted operands (the configurations' PERMUTE, ALGO_TGETT in src/tensors/contraction.jl):
+# with "A", "B" or "AB", that operand is first permuted into GEMM order, A as (M modes, K modes)
+# and B as (K modes, N modes), M and N in D's order and K in A's (Tensors.gemm_order). The GETT
+# kernel then sees the permuted problem; the permutation itself reads and writes the operand
+# once, at about 80% of the DRAM bandwidth (a plain copy reached 78-88% on an RTX 2080 Ti and
+# an RTX 4070, 2 December 2026).
+const PERMUTE_EFFICIENCY = 0.8
+function permuted_problem(p::Problem, permute::AbstractString)
+    permute == "none" && return p
+    D, A, B = p.modes
+    M = filter(in(A), D); N = filter(in(B), D); K = filter(in(B), A)
+    A2 = occursin('A', permute) ? vcat(M, K) : A
+    B2 = occursin('B', permute) ? vcat(K, N) : B
+    Problem(join(join.([D, A2, B2], '.'), '-'), p.extents)
+end
+# the cycles the permutations take (`padded`: the padded extents, per mode)
+function permute_cycles(p::Problem, permute::AbstractString, padded, gpu::GPUInfo; elsize = 2)
+    permute == "none" && return 0.0
+    D, A, B = p.modes
+    elements = (occursin('A', permute) ? prod(padded[A]) : 0) + (occursin('B', permute) ? prod(padded[B]) : 0)
+    2 * elements * elsize / (gpu.dram_bytes * PERMUTE_EFFICIENCY)
+end
+# the PERMUTE values worth trying: an operand already in GEMM order is never permuted
+function permute_options(p::Problem, values)
+    D, A, B = p.modes
+    q = permuted_problem(p, "AB")
+    needA = q.modes[2] != A; needB = q.modes[3] != B
+    filter(v -> v == "none" || ((occursin('A', v) <= needA) && (occursin('B', v) <= needB)), collect(values))
+end
+
 # ------------------------------------------------------------------------------------------
 # How the GETT layouts copy a tensor (src/tensors/gett.jl, the override path of
 # createGETTContractionPlan, and src/config.jl's copy tile heuristics)
@@ -138,8 +171,12 @@ end
 const STRIDED_BASE = 0.125
 const STRIDED_CAP = 0.25
 const SECTOR_CACHE = Dict{Any, Float64}()
+const SECTOR_LOCK = ReentrantLock()      # ordered_candidates ranks on several threads
 function sector_efficiency(vec_dims, other_dims, ext, wv, wo; elsize = 2)
-    get!(SECTOR_CACHE, (vec_dims, other_dims, Tuple(ext), wv, wo)) do
+    key = (vec_dims, other_dims, Tuple(ext), wv, wo)
+    cached = lock(() -> get(SECTOR_CACHE, key, nothing), SECTOR_LOCK)
+    cached === nothing || return cached
+    value = let
         function offsets(dims, count)
             strides = [prod(@view ext[1:q-1]; init = 1) for q in dims]
             exts = [ext[q] for q in dims]
@@ -158,6 +195,8 @@ function sector_efficiency(vec_dims, other_dims, ext, wv, wo; elsize = 2)
         sectors = Set{Int}(((a + b) * elsize) ÷ 32 for a in ov for b in oo)
         wv * wo * elsize / (32 * length(sectors))
     end
+    lock(() -> (SECTOR_CACHE[key] = value), SECTOR_LOCK)
+    value
 end
 strided_efficiency(vec_dims, other_dims, ext, wv, wo) =
     min(STRIDED_CAP, STRIDED_BASE * sector_efficiency(vec_dims, other_dims, ext, wv, wo) / (2 / 32))
@@ -345,19 +384,20 @@ end
 
 The model's estimate for one configuration (a NamedTuple or row with the tuner's fields; missing
 SPLIT_K, INDEXING and EDGE default to 1, "default" and "pad"), including the swizzle; Inf if the
-model considers it invalid.
+model considers it invalid. With PERMUTE, the permuted problem's estimate plus the permutation.
 """
 function score(c; gpu::GPUInfo = ada_6000, problem = Problem(c.name, collect(c.extents)))
     p = problem
     get_(f, d) = hasproperty(c, f) ? getproperty(c, f) : d
     edge = get_(:EDGE, "pad")
+    permute = get_(:PERMUTE, "none")
     s = Structure(c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N, c.OP_M, c.OP_N, c.OP_K,
                   c.kernel_str, get_(:SPLIT_K, 1), get_(:INDEXING, "default"), edge)
     padded = pad_extents(p.extents, p.modes, edge == "partial" ? (M = 1, N = 1, K = s.BK) : (M = s.BM, N = s.BN, K = s.BK))
     structure_valid(s, p, gpu, padded) || return Inf
-    t = layout_estimate(s, p, gpu, padded, c.is_A_col_major, c.is_B_col_major, c.is_D_col_major,
-                        collect(c.PERM_M), collect(c.PERM_N), collect(c.PERM_K))
-    t * swizzle_factor(c.cta_swizzle_str)
+    t = layout_estimate(s, permuted_problem(p, permute), gpu, padded, c.is_A_col_major, c.is_B_col_major,
+                        c.is_D_col_major, collect(c.PERM_M), collect(c.PERM_N), collect(c.PERM_K))
+    (t + permute_cycles(p, permute, padded, gpu)) * swizzle_factor(c.cta_swizzle_str)
 end
 
 # ------------------------------------------------------------------------------------------
@@ -365,30 +405,33 @@ end
 
 """
     ordered_candidates(name, extents; kernels, split_k_values, indexing_values, edge_values,
-                       swizzles, gpu = ada_6000, layouts_per_structure = 4, limit = 200_000,
-                       valid = nothing)
+                       permute_values = ["none"], swizzles, gpu = ada_6000,
+                       layouts_per_structure = 4, limit = 200_000, valid = nothing)
 
 The configurations of a contraction in increasing order of estimated time, as NamedTuples with
 the fields of the tuner's configurations (tuning/wmma-contraction.jl). Every valid structural
-part (block shape, warps, operator shape, kernel, split-K, edge, indexing) is combined with its
+part (block shape, warps, operator shape, kernel, split-K, edge, indexing) and pre-permuted
+operands (`permute_values`, as far as permute_options allows them) is combined with its
 `layouts_per_structure` best layouts and every swizzle. `valid(config)`, if given, is an extra
 validity check (the tuner passes its pre-check). At most `limit` configurations are returned.
 """
 function ordered_candidates(name, extents; kernels, split_k_values, indexing_values = ["default"],
-                            edge_values = ["pad"],
+                            edge_values = ["pad"], permute_values = ["none"],
                             swizzles = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8", "horizontal-16",
                                         "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"],
                             gpu::GPUInfo = ada_6000, layouts_per_structure = 4, limit = 200_000,
                             valid = nothing, with_estimates = false)
     p = Problem(name, extents)
-    D, A, B = p.modes
     perms_M = collect(permutations_of(p.Mmodes))
     perms_N = collect(permutations_of(p.Nmodes))
     perms_K = collect(permutations_of(p.Kmodes))
+    permutes = permute_options(p, permute_values)
+    problems = Dict(pv => permuted_problem(p, pv) for pv in permutes)
 
-    candidates = Tuple{Float64, Candidate}[]
+    # the valid structures (cheap), then their layouts on several threads (when Julia has them:
+    # tune.sh starts the tuner with up to 8), as this is most of the time the ranking takes
     padded_cache = Dict{Tuple{Int, Int, Int, String}, Vector{Int}}()
-
+    work = Tuple{Structure, String, Vector{Int}}[]
     for BM in 2 .^ (3:9), BN in 2 .^ (3:9), BK in 2 .^ (3:7), WM in 2 .^ (0:3), WN in 2 .^ (0:3),
         (OPM, OPN, OPK) in ((16, 16, 16), (8, 32, 16), (32, 8, 16)),
         kernel in kernels, split_k in split_k_values, indexing in indexing_values, edge in edge_values
@@ -398,33 +441,45 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
             pad_extents(p.extents, p.modes, edge == "partial" ? (M = 1, N = 1, K = BK) : (M = BM, N = BN, K = BK))
         end
         structure_valid(s, p, gpu, padded) || continue
+        for pv in permutes
+            push!(work, (s, pv, padded))
+        end
+    end
 
+    found = Vector{Vector{Tuple{Float64, Candidate}}}(undef, length(work))
+    Threads.@threads :dynamic for i in eachindex(work)
+        s, pv, padded = work[i]
+        q = problems[pv]
+        extra = permute_cycles(p, pv, padded, gpu)
+        out = Tuple{Float64, Candidate}[]
         # the layouts: estimate each, keep the best few
         best = Tuple{Float64, Tuple}[]
         for a_col in (false, true), b_col in (false, true), d_col in (false, true),
             pM in perms_M, pN in perms_N, pK in perms_K
 
-            t = layout_estimate(s, p, gpu, padded, a_col, b_col, d_col, pM, pN, pK)
+            t = layout_estimate(s, q, gpu, padded, a_col, b_col, d_col, pM, pN, pK)
             isfinite(t) || continue
-            push!(best, (t, (a_col, b_col, d_col, pM, pN, pK)))
+            push!(best, (t + extra, (a_col, b_col, d_col, pM, pN, pK)))
         end
-        isempty(best) && continue
-        sort!(best; by = first)
-
-        # the best few layouts that pass the extra check (the tuner's pre-check, which does not
-        # depend on the swizzle, so one swizzle per layout tells)
-        kept = 0
-        for (t, (a_col, b_col, d_col, pM, pN, pK)) in best
-            kept == layouts_per_structure && break
-            valid === nothing ||
-                valid(to_config(p, Candidate(s, a_col, b_col, d_col, pM, pN, pK, swizzles[1]))) ||
-                continue
-            kept += 1
-            for sw in swizzles
-                push!(candidates, (t * swizzle_factor(sw), Candidate(s, a_col, b_col, d_col, pM, pN, pK, sw)))
+        if !isempty(best)
+            sort!(best; by = first)
+            # the best few layouts that pass the extra check (the tuner's pre-check, which does
+            # not depend on the swizzle, so one swizzle per layout tells)
+            kept = 0
+            for (t, (a_col, b_col, d_col, pM, pN, pK)) in best
+                kept == layouts_per_structure && break
+                valid === nothing ||
+                    valid(to_config(p, Candidate(s, a_col, b_col, d_col, pM, pN, pK, swizzles[1], pv))) ||
+                    continue
+                kept += 1
+                for sw in swizzles
+                    push!(out, (t * swizzle_factor(sw), Candidate(s, a_col, b_col, d_col, pM, pN, pK, sw, pv)))
+                end
             end
         end
+        found[i] = out
     end
+    candidates = reduce(vcat, found; init = Tuple{Float64, Candidate}[])
 
     ordered = [(t, to_config(p, c)) for (t, c) in diversify(candidates, limit)]
     with_estimates ? ordered : [c for (_, c) in ordered]
@@ -436,6 +491,7 @@ struct Candidate
     a_col::Bool; b_col::Bool; d_col::Bool
     pM::Vector{Int}; pN::Vector{Int}; pK::Vector{Int}
     sw::String
+    permute::String
 end
 
 to_config(p::Problem, c::Candidate) =
@@ -444,7 +500,7 @@ to_config(p::Problem, c::Candidate) =
        OP_M = c.s.OPM, OP_N = c.s.OPN, OP_K = c.s.OPK, kernel_str = c.s.kernel, SPLIT_K = c.s.split_k,
        INDEXING = c.s.indexing, EDGE = c.s.edge,
        is_A_col_major = c.a_col, is_B_col_major = c.b_col, is_D_col_major = c.d_col,
-       PERM_M = c.pM, PERM_N = c.pN, PERM_K = c.pK, cta_swizzle_str = c.sw)
+       PERM_M = c.pM, PERM_N = c.pN, PERM_K = c.pK, cta_swizzle_str = c.sw, PERMUTE = c.permute)
 
 # Many candidates have equal or nearly equal estimates (e.g. they differ only in the number of
 # stages, a swizzle or a layout that the model cannot tell apart), and trying them one after

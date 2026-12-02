@@ -11,8 +11,8 @@
 #       "source" (the TCCG number), "permuted" ("A", "B" or "AB") and the operands' modes.
 #   julia --project=tuning tuning/permute-trial.jl times permute-trial.json [permute-times.csv]
 #       Times each variant's permutations on the GPU (Float16), the minimum of 20 runs with CUDA
-#       events: permutedims! (CUDA.jl's generic kernel: an upper bound for a permutation kernel
-#       of our own) and copyto! of the same tensor (a lower bound: one read and one write).
+#       events: permutedims! (CUDA.jl's generic kernel), copyto! of the same tensor (a lower
+#       bound: one read and one write), and GemmKernels.Tensors.permute_tensor! (ALGO_TGETT's).
 
 using JSON
 
@@ -61,7 +61,7 @@ end
 # CUDA only for timing (CUDA.@elapsed must be defined before the function below is read)
 const MODE = get(ARGS, 1, "")
 if MODE == "times"
-    using CUDA
+    using CUDA, GemmKernels
 end
 
 MODE == "times" && @eval function times(path, out)
@@ -71,7 +71,7 @@ MODE == "times" && @eval function times(path, out)
         minimum(CUDA.@elapsed(f()) for _ in 1:runs)
     end
     io = open(out, "w")
-    println(io, "variant,source,name,permuted,operand,elements,permutedims_us,copy_us")
+    println(io, "variant,source,name,permuted,operand,elements,permutedims_us,copy_us,permute_tensor_us")
     for (i, v) in enumerate(JSON.parsefile(path))
         ext = v["extents"]
         for op in ("A", "B")
@@ -84,8 +84,18 @@ MODE == "times" && @eval function times(path, out)
             flat = CuArray{Float16}(undef, length(src))
             t_copy = best_time(() -> copyto!(flat, vec(src)))
             @assert Array(dst) == permutedims(Array(src), perm)
+            # GemmKernels' own permutation kernel (ALGO_TGETT), where this version has it
+            t_ours = if isdefined(GemmKernels.Tensors, :permute_tensor!)
+                fill!(dst, 0)
+                t = best_time(() -> GemmKernels.Tensors.permute_tensor!(dst, src, perm))
+                @assert Array(dst) == permutedims(Array(src), perm)
+                t
+            else
+                NaN
+            end
             line = join(Any[i, v["source"], v["name"], v["permuted"], op, length(src),
-                            round(1e6 * t_perm; digits = 1), round(1e6 * t_copy; digits = 1)], ",")
+                            round(1e6 * t_perm; digits = 1), round(1e6 * t_copy; digits = 1),
+                            round(1e6 * t_ours; digits = 1)], ",")
             println(io, line); println(line)
             CUDA.unsafe_free!.((src, dst, flat))
         end

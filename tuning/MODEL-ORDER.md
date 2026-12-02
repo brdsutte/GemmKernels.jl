@@ -240,6 +240,17 @@ random with the same seed in one run (TC16, by 0.3%). On the seven other TCs it 
 0.6% against revision 2 (most on TC33, 41 and 47, up to 2.7%), the price of every third
 configuration being a random one.
 
+## Pre-permuted operands (3 December 2026)
+
+The search space gained a dimension, `PERMUTE` (`none`, `A`, `B`, `AB`): an operand can first be
+permuted into GEMM order by a kernel of its own (`ALGO_TGETT`), as cuTENSOR's TTGT does. The model
+estimates such a configuration on the permuted problem, plus the permutation: one read and one
+write of the operand at 80% of the DRAM bandwidth (`dram_bytes`, from the device's memory clock
+and bus width). `permute_options` leaves out the values that would permute an operand already in
+GEMM order. This adds no measured times to the model: the 80% is a property of the GPU's memory
+(a plain copy reached 78-88% on an RTX 2080 Ti and an RTX 4070). Ranking now runs on several
+threads, as the permuted variants multiply its work by up to four.
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada
