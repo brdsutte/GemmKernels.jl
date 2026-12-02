@@ -293,27 +293,29 @@ function load_reference(path)
     return reference_cache[][2]
 end
 
-# allocate data and compile kernels
-function prepare_config(problem, config, fake=false)
-    @info "Preparing $(repr_row(config))"
+# Allocate a problem's data, once per problem: the workers serve several problems in turn, so
+# free the previous problem's data (and the reference it was verified against) first. tune.jl
+# calls this before a problem's clock starts, so that allocating the data and loading the
+# reference (seconds for the largest problems) do not count as sweeping time; with a reference
+# path (the measurement worker), it loads the reference too.
+function prepare_problem(problem, fake=false, reference_path=nothing)
     state = prepared_state[]
-
-    # the measurement worker now serves several problems in turn: free the previous problem's
-    # data when the problem changes
     if state !== nothing && hasproperty(state, :problem) && !same_problem(state.problem, problem)
         foreach(CUDA.unsafe_free!, state.data)
         prepared_state[] = state = nothing
+        reference_cache[] = (nothing, nothing)
         GC.gc(true)
-        CUDA.reclaim()
+        # a compilation worker (fake data) only has a CUDA context while allocating, and
+        # CUDA.reclaim would create one
+        fake || CUDA.reclaim()
     end
 
-    # (re)allocate data
-    data = if state === nothing
+    if state === nothing
         # make plan_matmul work without a context
         GemmKernels.OVERRIDE_max_shmem[] = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
         GemmKernels.OVERRIDE_cap[] = capability(device())
 
-        try
+        data = try
             # this is the only place where we allocate device memory.
             # other allocation failures will be reported as crashes.
             allocate_data(problem; fake)
@@ -331,9 +333,19 @@ function prepare_config(problem, config, fake=false)
                 CUDA.device_reset!()
             end
         end
-    else
-        state.data
+        prepared_state[] = (; problem, data)
     end
+
+    reference_path === nothing || load_reference(reference_path)
+    return "success"
+end
+
+# allocate data (if not done yet for this problem) and compile kernels
+function prepare_config(problem, config, fake=false)
+    @info "Preparing $(repr_row(config))"
+    status = prepare_problem(problem, fake)
+    status == "success" || return status
+    data = prepared_state[].data
     prepared_state[] = (; problem, data)
 
     # compile and warm-up
@@ -377,12 +389,50 @@ is_sticky_cuda_error(err) = err isa CuError && Int(err.code) in STICKY_CUDA_ERRO
 # worker that timed out does not stop them (in the 28 November sweep a ptxas kept running
 # for over 20 minutes after its worker was gone).
 function kill_children(worker)
+    worker in procs() || return     # gone already
     try
         ospid = Distributed.worker_from_id(worker).config.ospid
         ospid === nothing || run(ignorestatus(`pkill -KILL -P $ospid`))
     catch err
         @warn "Could not stop the processes of worker $worker: $(sprint(showerror, err))"
     end
+end
+
+# Stop a worker at once: its child processes (see kill_children), then the worker process
+# itself, with SIGKILL. A worker busy compiling or running a kernel does not handle rmprocs's
+# request to exit, and rmprocs then waits 15 s before sending SIGQUIT and another 15 s before
+# SIGKILL, during which the task that called it waits too.
+function kill_worker(worker)
+    kill_children(worker)
+    try
+        ospid = Distributed.worker_from_id(worker).config.ospid
+        ospid === nothing || run(ignorestatus(`kill -KILL $ospid`))
+    catch
+        # the worker is gone already
+    end
+end
+
+# Stop a worker at once (see kill_worker) and remove it.
+function remove_worker(worker)
+    kill_worker(worker)
+    try
+        rmprocs(worker; waitfor=30)
+    catch err
+        log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
+        @error "Failed to stop worker $worker\n$log"
+    end
+end
+
+# The resident memory of this process, in bytes: compilation workers serve several problems in
+# turn, and are replaced between problems once their memory has grown too much.
+function worker_rss()
+    try
+        for line in eachline("/proc/self/status")
+            startswith(line, "VmRSS:") && return 1024 * parse(Int, split(line)[2])
+        end
+    catch
+    end
+    return Int(Sys.maxrss())
 end
 
 # The GPU's SM clock, in MHz (NaN if NVML cannot tell), read right after every profiled run in
@@ -1080,15 +1130,86 @@ function main()
     measurement_cpu_mem_target = max(3*maximum(sizeof, problems), measurement_heap_min)
     measurement_worker = Ref{Any}(nothing)
 
+    # Time accounting: every problem gets the same sweeping time, whether it comes first or not.
+    # Its clock starts once its workers are ready and its data is prepared: starting and warming
+    # up workers (only needed for the first problem, or to replace workers), allocating the data
+    # and loading the reference, and checkpointing do not count. Before, the first problem paid
+    # for starting the measurement worker (16.7 s) and for the first measurement's compilation
+    # of the tuner's own code (about 25 s), and every problem for starting its compilation
+    # workers: with 2 minutes per problem on the RTX 2080 Ti (1 December), the first
+    # measurement came 55 s into a problem on median, and TC1 got no result at all. The cost
+    # model's ranking of the configurations does count (it is part of the model's search
+    # order; compare-orders.jl used to add it). The excluded times are logged, and written per
+    # problem to <configs>-tc-times.csv, with the time to the first measurement and the time
+    # it took to stop.
+    tc_times_path = replace(config_path, r"\.arrow$" => "") * "-tc-times.csv"
+
+    # The compilation workers serve all problems (GK_KEEP_COMPILE_WORKERS=1, the default), as
+    # the measurement worker does: before, every problem started its own, which took over a
+    # minute per problem with 64 workers (rapper). A worker whose memory (resident set) grew
+    # beyond GK_COMPILE_WORKER_MAX_RSS MiB (default: 2500, the memory budgeted per compilation
+    # worker) is replaced between problems. GK_KEEP_COMPILE_WORKERS=0 starts new ones for every
+    # problem, as before (but before the problem's clock starts).
+    keep_compile_workers = get(ENV, "GK_KEEP_COMPILE_WORKERS", "1") == "1"
+    compile_worker_max_rss = parse(Int, get(ENV, "GK_COMPILE_WORKER_MAX_RSS", "2500")) * 2^20
+    compile_worker_cpu_mem_target = 1500*2^20  # reasonable size of the heap
+    compile_worker_cpu_mem_limit = 2500*2^20   # compilation headroom
+    compile_pool = Int[]
+
+    # Stopping a problem at its time limit: no new configuration is started (before, the
+    # workers went on with the up to 100 configurations queued for compilation and the up to
+    # 2 per compilation worker queued for measurement, and every compilation in progress could
+    # take up to COMPILE_TIME_LIMIT), and the configurations in progress get GK_STOP_GRACE
+    # seconds (default 10) to finish. Workers still busy after that are stopped, and replaced
+    # before the next problem's clock starts. Configurations not measured keep the status
+    # "pending" (queued or compiling) or "promising" (compiled, waiting for the measurement
+    # worker), and are tried again in a later run, as before.
+    stop_grace = parse(Float64, get(ENV, "GK_STOP_GRACE", "10"))
+
+    # Configurations to warm up new workers with, outside the problems' clocks: moderately
+    # sized ones, the first few of a fixed random order that pass the pre-check; the first one
+    # that compiles is used.
+    function warmup_candidates(problem; n = 10)
+        iter = @isdefined(random_config_iterator) ? random_config_iterator(problem) : config_iterator(problem)
+        fetch(@async begin
+            # the task's own random number generator, so that this changes no other order
+            Random.seed!(0)
+            candidates = []
+            for config in iter
+                hasproperty(config, :SPLIT_K) && config.SPLIT_K != 1 && continue
+                (config.BLOCK_M in (64, 128) && config.BLOCK_N in (64, 128) &&
+                 config.BLOCK_K in (32, 64)) || continue
+                precheck_config(config; max_shmem) === nothing || continue
+                push!(candidates, config)
+                length(candidates) == n && break
+            end
+            candidates
+        end)
+    end
+
+    # Warm up a new worker: compile (and on the measurement worker, measure and verify) one
+    # configuration, so that compiling the tuner's own code happens before the problem's clock
+    # starts. Returns the configuration used, or nothing if none of the candidates compiled.
+    function warm_up(worker, problem, candidates; measure)
+        for config in candidates
+            _, status = @something(
+                remotecall_until(prepare_config, worker, problem, config, !measure; timeout=COMPILE_TIME_LIMIT),
+                error("Time-out preparing a configuration to warm up worker $worker"))
+            status == "success" || continue
+            if measure
+                @something(
+                    remotecall_until(measure_config, worker, problem, config, Inf, FILTER, false,
+                                     reference_results[problem]; timeout=COMPILE_TIME_LIMIT),
+                    error("Time-out measuring a configuration to warm up worker $worker"))
+            end
+            return config
+        end
+        return nothing
+    end
+
     for (problem_idx, problem) in enumerate(problems)
         println("\nProcessing $problem [$problem_idx/$(length(problems))]...")
         configs = select_configs(all_configs, problem)
-        if STRATEGY == "model"
-            candidates, t_model = model_order(problem)
-            println(" - cost model: $(length(candidates)) configurations in order, in $(round(t_model; digits = 1)) s")
-        end
-        sweep_start = time()
-        sweep_start_date = now()
 
         # Determine time we already spent on this problem on previous runs.
         time_spent_for_problem = maximum(configs.found_after; init=0)
@@ -1121,6 +1242,9 @@ function main()
 
         njobs = total_count - initial_count
         if (njobs > 0) && (parse(Int, get(ENV, "GK_PLOT_ONLY", "0")) == 0)
+            # everything up to the start of the problem's clock is excluded from its time
+            prep_t0 = time()
+
             # Determine memory requirement
             println(" - problem memory requirement: $(Base.format_bytes(sizeof(problem)))")
             problem_cpu_memory_available = cpu_memory_available * memory_margin
@@ -1152,25 +1276,55 @@ function main()
                 end
             end
 
-            # start (or keep) the measurement worker before the compilation workers start
-            # competing for the CPU
-            initial_measurement_worker = nothing
+            # the configurations to warm up new workers with (only computed if needed)
+            warmup_configs = nothing
+            get_warmup_configs() = (warmup_configs === nothing && (warmup_configs = warmup_candidates(problem)); warmup_configs)
+            warm_config = nothing
+
+            # start (or keep) the measurement worker, and warm it up, before the compilation
+            # workers start competing for the CPU
+            startup_time = 0.0
             if measurement_worker[] === nothing || !(measurement_worker[] in workers())
-                try
-                    startup = @elapsed initial_measurement_worker = add_measurement_worker(1)[1]
-                    println(" - started the measurement worker in $(prettytime(startup))")
+                ms_startup = @elapsed try
+                    add_measurement_worker(1)
+                    warm_config = warm_up(measurement_worker[], problem, get_warmup_configs(); measure = true)
+                    warm_config === nothing && @warn "No configuration to warm up the measurement worker with compiled"
                 catch err
-                    @error "Failed to add measurement worker: $(sprint(Base.showerror, err))"
+                    @error "Failed to start or warm up the measurement worker: $(sprint(Base.showerror, err))"
+                    measurement_worker[] === nothing || remove_worker(measurement_worker[])
+                    measurement_worker[] = nothing
                 end
+                startup_time += ms_startup
+                println(" - started and warmed up the measurement worker in $(prettytime(ms_startup))")
             else
-                initial_measurement_worker = measurement_worker[]
                 println(" - reusing the measurement worker")
             end
+            # the problem's data and reference, on the measurement worker
+            if measurement_worker[] !== nothing
+                prep_status = try
+                    prep_r = remotecall_until(prepare_problem, measurement_worker[], problem, false,
+                                              reference_results[problem]; timeout=COMPILE_TIME_LIMIT)
+                    prep_r === nothing ? "time-out" : prep_r[2]
+                catch err
+                    sprint(Base.showerror, err)
+                end
+                if prep_status == "oom"
+                    # as before, every configuration will be recorded as "oom"
+                    @warn "Not enough GPU memory for $problem on the measurement worker"
+                elseif prep_status != "success"
+                    @error "Failed to prepare $problem on the measurement worker: $prep_status"
+                    remove_worker(measurement_worker[])
+                    measurement_worker[] = nothing
+                end
+            end
+            # a measurement worker that failed to start is started by the measurement task,
+            # within the problem's time
+            initial_measurement_worker = measurement_worker[]
 
             # Spawn compilation workers
             compile_workers, add_compile_worker = let
-                cpu_mem_target = 1500*2^20  # reasonable size of the heap
-                cpu_mem_limit = 2500*2^20   # compilation headroom
+                cpu_mem_target = compile_worker_cpu_mem_target
+                cpu_mem_limit = compile_worker_cpu_mem_limit
 
                 max_workers_cpu_mem = floor(Int, problem_cpu_memory_available / cpu_mem_limit)
                 max_workers_cpu_threads = MAX_COMPILE_WORKERS
@@ -1193,6 +1347,63 @@ function main()
                 end
             end
 
+            # the compilation workers kept from previous problems: replace those whose memory
+            # grew too much, start the missing ones, and warm up the new ones
+            filter!(w -> w in workers(), compile_pool)
+            rss = asyncmap(compile_pool) do w
+                rss_r = try remotecall_until(worker_rss, w; timeout=30) catch; nothing end
+                rss_r === nothing ? typemax(Int) : rss_r[2]
+            end
+            too_big = [w for (w, m) in zip(compile_pool, rss) if m > compile_worker_max_rss]
+            num_compile_workers_replaced = length(too_big)
+            if !isempty(compile_pool)
+                println(" - memory of the $(length(compile_pool)) compilation workers kept: " *
+                        "median $(Base.format_bytes(round(Int, median(rss)))), max $(Base.format_bytes(maximum(rss))); " *
+                        "replacing $(length(too_big)) above $(Base.format_bytes(compile_worker_max_rss))")
+            end
+            foreach(remove_worker, too_big)
+            setdiff!(compile_pool, too_big)
+            compile_rss_median = isempty(rss) ? NaN : median(rss) / 2^20
+            new_compile_workers = Int[]
+            if length(compile_pool) < compile_workers
+                cw_startup = @elapsed try
+                    append!(new_compile_workers, add_compile_worker(compile_workers - length(compile_pool)))
+                catch err
+                    @error "Failed to add compilation workers: $(sprint(Base.showerror, err))"
+                end
+                startup_time += cw_startup
+                append!(compile_pool, new_compile_workers)
+                println(" - started $(length(new_compile_workers)) compilation workers in $(prettytime(cw_startup))")
+            end
+            # the problem's (fake) data on the compilation workers this problem uses; warm up the new ones
+            warm_compile = @elapsed failed = asyncmap(first(compile_pool, compile_workers)) do w
+                try
+                    _, w_status = @something(
+                        remotecall_until(prepare_problem, w, problem, true; timeout=COMPILE_TIME_LIMIT),
+                        error("time-out"))
+                    w_status == "success" || error(w_status)
+                    if w in new_compile_workers
+                        warm_up(w, problem, warm_config === nothing ? get_warmup_configs() : [warm_config];
+                                measure = false) === nothing &&
+                            @warn "No configuration to warm up compilation worker $w with compiled"
+                    end
+                    false
+                catch err
+                    @error "Failed to prepare compilation worker $w: $(sprint(Base.showerror, err))"
+                    true
+                end
+            end
+            for (w, f) in zip(first(compile_pool, compile_workers), failed)
+                f || continue
+                remove_worker(w)
+                # its task starts a new one, within the problem's time
+                filter!(!=(w), compile_pool)
+            end
+            isempty(new_compile_workers) || println(" - warmed up the new compilation workers in $(prettytime(warm_compile))")
+            startup_time += isempty(new_compile_workers) ? 0.0 : warm_compile
+            num_compilation_workers_started_before = num_compilation_workers_started
+            num_measurement_workers_started_before = num_measurement_workers_started
+
             # Functionality to quickly detect already seen configurations, by hashing
             # all columns except the status/time/found_after/sm_clock ones added by the tuning script.
             problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock"]), names(all_configs)))
@@ -1205,8 +1416,25 @@ function main()
             checkpoint_interval = max(300, 20 * checkpoint_duration)
             println(" - checkpointing every $(prettytime(checkpoint_interval))")
 
+            # Start the problem's clock (see the time accounting above)
+            sweep_start = time()
+            sweep_start_date = now()
+            excluded_time = sweep_start - prep_t0
+            println(" - starting the clock after $(prettytime(excluded_time)) of preparations, " *
+                    "of which $(prettytime(startup_time)) starting and warming up workers")
+            first_new_row = nrow(all_configs) + 1
+
+            # the cost model's order: computed now, within the problem's time
+            t_model = 0.0
+            if STRATEGY == "model"
+                candidates, t_model = model_order(problem)
+                println(" - cost model: ranked $(length(candidates)) configurations in $(round(t_model; digits = 1)) s, within the problem's time")
+            end
+
             # Process jobs!
-            reference_result = deserialize(reference_results[problem])
+            # (the measurement worker verifies results itself; the reference is only loaded
+            # here if it returns a result to verify)
+            reference_result = nothing
             initial_category_counters = Dict(counter(configs[!, "status"]))
             p = Progress(njobs; desc="Measuring configurations:", showspeed=true, output=PROGRESS_OUTPUT)
 
@@ -1220,6 +1448,17 @@ function main()
                 collection[key] = get(collection, key, 0.0) + value
                 return value
             end
+
+            # for stopping (see GK_STOP_GRACE): whether the problem's time is up, and the workers
+            # busy with a configuration (worker => since when)
+            stopping = Ref(false)
+            busy = Dict{Int, Float64}()
+            stop_t0 = Ref(NaN)
+            num_stopped_busy = Ref(0)
+            # the time to the first measured configuration (success or slow), from the clock's start
+            first_measured = Ref(NaN)
+            # each compilation task's worker when it ends (kept for the next problem)
+            final_compile_workers = Any[nothing for _ in 1:compile_workers]
             results = Channel(Inf)
             initial_jobs = Channel(100)
             promising_jobs = Channel(2 * compile_workers)
@@ -1256,9 +1495,10 @@ function main()
                 compilation_time_master = 0
                 compilation_time_master_per_status = Dict{Symbol, Float64}()
 
-                for _ in 1:compile_workers
+                for slot in 1:compile_workers
                     errormonitor(@async begin
-                        worker = nothing
+                        # a worker kept from the previous problems, if there is one
+                        worker = slot <= length(compile_pool) ? compile_pool[slot] : nothing
                         while isopen(initial_jobs)
                             # keep track of the time spend on the master, and on the workers
                             master_t0 = time()
@@ -1274,6 +1514,9 @@ function main()
                                 break
                             end
                             wait_t1 = time(); note_time(compilation_times_master, :wait_for_take_initial_jobs, wait_t1 - wait_t0); wait_t0 = wait_t1
+                            # a closed channel still hands out the configurations queued in it:
+                            # once the problem's time is up, leave them (status "pending")
+                            stopping[] && break
                             config = all_configs[i, :]
 
                             # ensure we still have a worker
@@ -1291,13 +1534,18 @@ function main()
                             end
 
                             wait_t1 = time(); note_time(compilation_times_master, :wait_for_worker_startup, wait_t1 - wait_t0); wait_t0 = wait_t1
+                            # (starting a worker takes a while: the problem's time may be up now)
+                            stopping[] && break
 
                             status = try
                                 # prepare
-                                preparing, status = @something(
-                                    remotecall_until(prepare_config, worker, problem, NamedTuple(config), true; timeout=COMPILE_TIME_LIMIT),
-                                    error("Time-out preparing configuration")
-                                )
+                                worker === nothing || (busy[worker] = time())
+                                r = try
+                                    remotecall_until(prepare_config, worker, problem, NamedTuple(config), true; timeout=COMPILE_TIME_LIMIT)
+                                finally
+                                    worker === nothing || delete!(busy, worker)
+                                end
+                                preparing, status = @something(r, error("Time-out preparing configuration"))
                                 worker_elapsed += note_time(compilation_times_worker, :preparing, preparing)
                                 wait_t1 = time(); note_time(compilation_times_master, :wait_for_worker_preparing, wait_t1 - wait_t0); wait_t0 = wait_t1
 
@@ -1308,16 +1556,16 @@ function main()
 
                                 config.status = "promising"
                             catch err
-                                config.status = "crashed_during_compile"
-                                log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
-                                @error "Unexpected exception on worker $worker\n$log"
-                                kill_children(worker)
-                                try
-                                    rmprocs(worker; waitfor=30)
-                                catch err
+                                if stopping[]
+                                    # stopped at the end of the problem's time (see GK_STOP_GRACE)
+                                    config.status = "pending"
+                                    @info "Stopped worker $worker, still compiling $(repr_row(config)) at the end of the problem's time"
+                                else
+                                    config.status = "crashed_during_compile"
                                     log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
-                                    @error "Failed to stop worker $worker\n$log"
+                                    @error "Unexpected exception on worker $worker\n$log"
                                 end
+                                remove_worker(worker)
                                 worker = nothing
                                 wait_t1 = time(); note_time(compilation_times_master, :wait_for_removing_crashed_worker, wait_t1 - wait_t0); wait_t0 = wait_t1
                             finally
@@ -1331,7 +1579,7 @@ function main()
                                         isa(err, EOFError) || rethrow()
                                         break
                                     end
-                                else
+                                elseif config.status != "pending"
                                     wait_t0 = time()
                                     config.found_after = time_spent_for_problem + time() - sweep_start
                                     push!(results, (worker, i))
@@ -1344,6 +1592,8 @@ function main()
                                 compilation_time_worker += worker_elapsed
                             end
                         end
+                        # kept for the next problem
+                        final_compile_workers[slot] = worker
                     end)
                 end
 
@@ -1369,6 +1619,9 @@ function main()
                                 break
                             end
                             wait_t1 = time(); note_time(measurement_times_master, :wait_for_take_promising_jobs, wait_t1 - wait_t0); wait_t0 = wait_t1
+                            # leave the configurations still queued once the problem's time is up
+                            # (status "promising")
+                            stopping[] && break
                             config = all_configs[i, :]
 
                             # ensure we still have a worker
@@ -1385,7 +1638,11 @@ function main()
                                 end
                             end
                             wait_t1 = time(); note_time(measurement_times_master, :wait_for_worker_startup, wait_t1 - wait_t0); wait_t0 = wait_t1
+                            # (starting a worker takes a while: the problem's time may be up now)
+                            stopping[] && break
 
+                            busy_worker = worker
+                            busy_worker === nothing || (busy[busy_worker] = time())
                             try
                                 # prepare
                                 preparing, status = @something(
@@ -1432,6 +1689,7 @@ function main()
                                 verified = if result isa Bool
                                     result
                                 else
+                                    reference_result === nothing && (reference_result = deserialize(reference_results[problem]))
                                     verifying, v = @something(
                                         remotecall_until(verify, worker, problem, reference_result, result),
                                         error("Time-out verifying results")
@@ -1453,21 +1711,26 @@ function main()
                                     best_event_time[] = event_time
                                 end
                             catch err
-                                config.status = "crashed_during_measure"
-                                log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
-                                @error "Unexpected exception on worker $worker\n$log"
-                                kill_children(worker)
-                                try
-                                    rmprocs(worker; waitfor=30)
-                                catch err
+                                if stopping[]
+                                    # stopped at the end of the problem's time (see GK_STOP_GRACE)
+                                    config.status = "promising"
+                                    @info "Stopped worker $worker, still measuring $(repr_row(config)) at the end of the problem's time"
+                                else
+                                    config.status = "crashed_during_measure"
                                     log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
-                                    @error "Failed to stop worker $worker\n$log"
+                                    @error "Unexpected exception on worker $worker\n$log"
                                 end
+                                remove_worker(worker)
                                 worker = nothing
                                 wait_t1 = time(); note_time(measurement_times_master, :wait_for_removing_crashed_worker, wait_t1 - wait_t0); wait_t0 = wait_t1
                             finally
-                                config.found_after = time_spent_for_problem + time() - sweep_start
-                                push!(results, (worker, i))
+                                busy_worker === nothing || delete!(busy, busy_worker)
+                                if config.status != "promising"
+                                    config.found_after = time_spent_for_problem + time() - sweep_start
+                                    push!(results, (worker, i))
+                                    config.status in ("success", "slow") && isnan(first_measured[]) &&
+                                        (first_measured[] = time() - sweep_start)
+                                end
 
                                 wait_t1 = time(); note_time(measurement_times_master, :wait_for_push_results, wait_t1 - wait_t0); wait_t0 = wait_t1
 
@@ -1488,26 +1751,30 @@ function main()
                     nfinished = 0
                     new_configs = similar(all_configs, 0)
 
+                    function process_results()
+                        while isready(results)
+                            worker, i = take!(results)
+                            config = all_configs[i, :]
+                            # found_after is recorded where the outcome is decided: results that
+                            # are decided but not yet processed when the sweep stops (a checkpoint
+                            # saves them) then still carry the time they were found, not -Inf
+                            isfinite(config.found_after) ||
+                                (config.found_after = time_spent_for_problem + time() - sweep_start)
+                            push!(new_configs, config)
+                            nfinished += 1
+
+                            # Update configuration
+                            if config.status == "success"
+                                best_time = min(best_time, config.time)
+                            end
+                            @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
+                        end
+                    end
+
                     while true
                         # process results
                         if isready(results)
-                            while isready(results)
-                                worker, i = take!(results)
-                                config = all_configs[i, :]
-                                # found_after is recorded where the outcome is decided: results that
-                                # are decided but not yet processed when the sweep stops (a checkpoint
-                                # saves them) then still carry the time they were found, not -Inf
-                                isfinite(config.found_after) ||
-                                    (config.found_after = time_spent_for_problem + time() - sweep_start)
-                                push!(new_configs, config)
-                                nfinished += 1
-
-                                # Update configuration
-                                if config.status == "success"
-                                    best_time = min(best_time, config.time)
-                                end
-                                @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
-                            end
+                            process_results()
 
                             # save results every minute
                             if time() - t_checkpoint > checkpoint_interval
@@ -1654,25 +1921,50 @@ function main()
                         if istaskdone(job_submitter)
                             finish!(p)
                             println(" - tested all configurations")
+                            # (the configurations still queued are processed, as before)
+                            close(initial_jobs, EOFError())
+                            close(promising_jobs, EOFError())
                             break
                         end
-                        if !EXHAUSTIVE && best_time < target_time
+                        stop_reason = if !EXHAUSTIVE && best_time < target_time
                             finish!(p)
-                            println(" - found a configuration that beats the baseline")
-                            break
-                        end
-                        if (time() - sweep_start) > time_limits[problem]
+                            "found a configuration that beats the baseline"
+                        elseif (time() - sweep_start) > time_limits[problem]
                             cancel(p)
-                            println(" - reached time limit")
+                            "reached time limit"
+                        else
+                            nothing
+                        end
+                        if stop_reason !== nothing
+                            # Stop (see GK_STOP_GRACE): start no new configuration, give those in
+                            # progress some time to finish, then stop the workers still busy
+                            stop_t0[] = time()
+                            stopping[] = true
+                            close(initial_jobs, EOFError())
+                            close(promising_jobs, EOFError())
+                            println(" - $stop_reason after $(prettytime(stop_t0[] - sweep_start)); " *
+                                    "$(length(busy)) workers still busy")
+                            while !isempty(busy) && time() - stop_t0[] < stop_grace
+                                sleep(0.1)
+                            end
+                            stopped = collect(keys(busy))
+                            num_stopped_busy[] = length(stopped)
+                            isempty(stopped) ||
+                                println(" - stopping $(length(stopped)) workers still busy after $(prettytime(stop_grace))")
+                            # (their tasks remove them, and leave their configurations unmeasured)
+                            foreach(kill_worker, stopped)
+                            # the results that came in meanwhile
+                            t = time()
+                            while !isempty(busy) && time() - t < 10
+                                sleep(0.1)
+                            end
+                            process_results()
                             break
                         end
 
-                        sleep(5)
+                        # check the time limit again in 5 s, or right when it is reached
+                        sleep(clamp(time_limits[problem] - (time() - sweep_start), 0.1, 5))
                     end
-
-                    # Clean-up
-                    close(initial_jobs, EOFError())
-                    close(promising_jobs, EOFError())
 
                     # Print a summary
                     new_count = size(new_configs, 1)
@@ -1681,13 +1973,57 @@ function main()
                 end)
             end
 
+            swept = (isnan(stop_t0[]) ? time() : stop_t0[]) - sweep_start
+            stop_latency = isnan(stop_t0[]) ? NaN : time() - stop_t0[]
+            isnan(stop_latency) || println(" - stopped $(prettytime(stop_latency)) after the time limit")
+            new_rows = view(all_configs, first_new_row:nrow(all_configs), :status)
+            num_not_measured = count(in(("pending", "promising")), new_rows)
+            println(" - $num_not_measured configurations queued or in progress were not measured")
+
             checkpoint()
+
+            # the compilation workers for the next problem: those this problem's tasks ended with,
+            # and those it did not use
+            compile_pool = filter(w -> w in workers(),
+                                  vcat([w for w in final_compile_workers if w !== nothing],
+                                       compile_pool[min(compile_workers, length(compile_pool))+1:end]))
+            if !keep_compile_workers && !isempty(compile_pool)
+                try
+                    rmprocs(compile_pool; waitfor=30)
+                catch err
+                    @error "Failed to stop the compilation workers: $(sprint(Base.showerror, err))"
+                end
+                empty!(compile_pool)
+            end
+
+            # the time accounting (see above), one line per problem
+            new_file = !isfile(tc_times_path)
+            open(tc_times_path, "a") do io
+                new_file && println(io, join(["problem_idx", "name", "time_limit", "excluded",
+                    "excluded_worker_startup", "model_ranking", "first_measured_after", "swept",
+                    "stop_latency", "workers_stopped", "not_measured", "compile_workers",
+                    "compile_workers_started_before", "compile_workers_started_during",
+                    "compile_workers_replaced_for_memory", "compile_workers_rss_median_mib",
+                    "measurement_workers_started_before", "measurement_workers_started_during"], ","))
+                rd(x) = round(x; digits = 2)
+                println(io, join(Any[problem_idx, problem.name, rd(time_limits[problem]), rd(excluded_time),
+                    rd(startup_time), rd(t_model), rd(first_measured[]), rd(swept), rd(stop_latency),
+                    num_stopped_busy[], num_not_measured, compile_workers,
+                    num_compilation_workers_started_before,
+                    num_compilation_workers_started - num_compilation_workers_started_before,
+                    num_compile_workers_replaced, rd(compile_rss_median),
+                    num_measurement_workers_started_before,
+                    num_measurement_workers_started - num_measurement_workers_started_before], ","))
+            end
+            println(" - excluded from the problem's time: $(prettytime(excluded_time)); first measurement " *
+                    "after $(prettytime(first_measured[])) of its time (see $(basename(tc_times_path)))")
         end
 
-        # Remove workers, except the measurement worker, which serves the next problem too
+        # Remove any other workers (the measurement worker and the compilation workers serve the
+        # next problem too)
         if workers() != [myid()]
             for worker in workers()
-                worker == measurement_worker[] && continue
+                (worker == measurement_worker[] || worker in compile_pool) && continue
                 try
                     rmprocs(worker; waitfor=30)
                 catch err
@@ -1698,12 +2034,14 @@ function main()
         end
     end
 
-    # the measurement worker outlived its problems: remove it now
-    if measurement_worker[] !== nothing && measurement_worker[] in workers()
+    # the measurement and compilation workers outlived their problems: remove them now
+    leftover = filter(w -> w in workers(), vcat(compile_pool,
+                      measurement_worker[] === nothing ? Int[] : [measurement_worker[]]))
+    if !isempty(leftover)
         try
-            rmprocs(measurement_worker[]; waitfor=30)
+            rmprocs(leftover; waitfor=30)
         catch err
-            @error "Failed to stop the measurement worker: $(sprint(Base.showerror, err))"
+            @error "Failed to stop the workers: $(sprint(Base.showerror, err))"
         end
     end
 
