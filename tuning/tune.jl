@@ -975,6 +975,15 @@ function main()
     baseline_data = Dict()
     reference_result_dir = get_scratch!(GemmKernels, "reference_results")
     reference_results = Dict()
+    # The reference results (the output of every TC, tens to hundreds of MB each) are only
+    # needed during this run: delete them when it ends, also after an error or Ctrl-C. Until
+    # 2 December they stayed, and every run added another 48 to this scratch folder in the
+    # Julia depot (shared by all clones and worktrees).
+    atexit() do
+        for path in values(reference_results)
+            rm(path; force=true)
+        end
+    end
     let
         worker = addworkers(1; tag="baseline")[1]
         @showprogress desc="Measuring baselines:" for problem in problems
