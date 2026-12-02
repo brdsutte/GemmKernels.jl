@@ -146,6 +146,20 @@ mutable struct ContractionPlan
     end
 end
 
+# ALGO_TGETT: permute the operands the plan permutes into its buffers (allocated on first use);
+# returns the arrays to run the GETT kernel on
+function permuted_operands!(plan::ContractionPlan, a, b)
+    if plan.permA !== nothing
+        plan.bufA === nothing && (plan.bufA = CuArray{eltype(a)}(undef, permuted_size(a, plan.permA)))
+        a = permute_tensor!(plan.bufA, a, plan.permA)
+    end
+    if plan.permB !== nothing
+        plan.bufB === nothing && (plan.bufB = CuArray{eltype(b)}(undef, permuted_size(b, plan.permB)))
+        b = permute_tensor!(plan.bufB, b, plan.permB)
+    end
+    return a, b
+end
+
 export contraction!
 function contraction!(plan::ContractionPlan, α, a, b, β, c, d;
                       kernel=Kernel.matmul_singlestage)
@@ -162,14 +176,7 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d;
     if plan.algo == ALGO_GETT
         GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
     elseif plan.algo == ALGO_TGETT
-        if plan.permA !== nothing
-            plan.bufA === nothing && (plan.bufA = CuArray{eltype(a)}(undef, permuted_size(a, plan.permA)))
-            a = permute_tensor!(plan.bufA, a, plan.permA)
-        end
-        if plan.permB !== nothing
-            plan.bufB === nothing && (plan.bufB = CuArray{eltype(b)}(undef, permuted_size(b, plan.permB)))
-            b = permute_tensor!(plan.bufB, b, plan.permB)
-        end
+        a, b = permuted_operands!(plan, a, b)
         GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
     else
         throw(ArgumentError("Unsupported algorithm!"))
@@ -181,10 +188,15 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d, opAB, opABC)
     if (opAB == *) && (opABC == +)
         contraction!(plan, α, a, b, β, c, d)
     elseif (opAB == +) && (opABC == max)
-        plan.algo == ALGO_GETT ||
-            throw(ArgumentError("The (+, max) contraction is only implemented with ALGO_GETT"))
-        plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
-                               plan.algo, operator=Operator.TropicalFPUOp)
+        if plan.algo == ALGO_TGETT
+            # plan.desc has the operands in GEMM order: permute them, and plan a GETT on that
+            a, b = permuted_operands!(plan, a, b)
+            plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
+                                   algo=ALGO_GETT, operator=Operator.TropicalFPUOp)
+        else
+            plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
+                                   plan.algo, operator=Operator.TropicalFPUOp)
+        end
         contraction!(plan, α, a, b, β, c, d)
     else
         error("Unsupported operator combination!")

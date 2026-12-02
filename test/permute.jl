@@ -94,6 +94,24 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             end
         end
 
+        @testcase "tropical contraction with ALGO_TGETT" begin
+            # D[m, n] = max(C[m, n], maxₖ A[m, k] + B[k, n]), with C = -Inf, and A stored as
+            # (K, M), so that ALGO_TGETT permutes it
+            M = N = K = 256
+            A_km = CUDA.rand(Float32, K, M)
+            B = CUDA.rand(Float32, K, N)
+            C = CUDA.fill(-Inf32, M, N)
+            D = CUDA.zeros(Float32, M, N)
+            plan = Tensors.ContractionPlan(1, A_km, TensorDescriptor(A_km), [3, 1], B, TensorDescriptor(B), [3, 2],
+                                           1, C, TensorDescriptor(C), [1, 2], D, TensorDescriptor(D), [1, 2];
+                                           algo = Tensors.ALGO_TGETT, permute = :A, operator = Operator.FPUOp,
+                                           computeType = Float32, accumulateType = Float32)
+            Tensors.contraction!(plan, 1, A_km, B, 1, C, D, +, max)
+            A_host, B_host = Array(A_km), Array(B)
+            reference = [maximum(A_host[k, m] + B_host[k, n] for k in 1:K) for m in 1:M, n in 1:N]
+            @test Array(D) ≈ reference
+        end
+
         @testcase "the plan's arguments" begin
             # modes 1 (M) and 2 (N): 64; modes 3 and 4 (K): 32
             a = CUDA.rand(Float16, 32, 64, 32); b = CUDA.rand(Float16, 32, 32, 64)
