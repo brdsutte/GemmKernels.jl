@@ -168,10 +168,34 @@ RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
-# in seconds, plus BENCHMARK_COOLING times the variant's previous run time, so that the GPU
-# stays cool as during the sweep
-const BENCHMARK_PAUSE = parse(Float64, get(ENV, "GK_BENCHMARK_PAUSE", "0.2"))
-const BENCHMARK_COOLING = 3.0
+# GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
+# Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
+# (1 December), and with unlocked clocks they let the GPU drop its clock: the RTX 2080 Ti ran
+# nearly all of phase 3 at its base clock of 1350 MHz, while the sweep's best measurements ran
+# at up to 1950 MHz (2 December). With locked clocks they only cost time. Default: no pause
+# (until 2 December: 0.2 s plus 3 times the previous run time).
+const BENCHMARK_PAUSE = parse(Float64, get(ENV, "GK_BENCHMARK_PAUSE", "0"))
+const BENCHMARK_COOLING = parse(Float64, get(ENV, "GK_BENCHMARK_COOLING", "0"))
+benchmark_pause(times) = BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(times) ? 0.0 : last(times))
+
+# Idle-clock measurements (GK_CLOCK_CHECK=1, the default; 0 turns this off). With unlocked
+# clocks, a GPU that has been idle for a while runs the next kernel at a low clock: in the 2
+# December sweep on the RTX 6000 Ada, the first measurement of 17 of the 48 TCs (the one the
+# cost model ranked highest; the GPU idles while a TC is prepared and ranked) ran with the
+# clock at 210-1400 MHz instead of 2505-2685, up to 3 times too slow. So the measurement worker
+# - runs the configuration's kernel for CLOCK_SPIN seconds before measuring after more than
+#   IDLE_GAP seconds without measuring (with locked clocks, this costs CLOCK_SPIN at the start
+#   of each TC, within its time); and
+# - measures again (up to twice, after running the kernel for CLOCK_SPIN seconds) when the SM
+#   clock read right after a measurement is below GK_LOW_CLOCK (default 0.6) times the highest
+#   clock it has seen. The RTX 2080 Ti's base clock of 1350 MHz is 0.69 times its highest
+#   (1950 MHz), so it does not count as low. With locked clocks, this never happens.
+const CLOCK_CHECK = get(ENV, "GK_CLOCK_CHECK", "1") == "1"
+const LOW_CLOCK = parse(Float64, get(ENV, "GK_LOW_CLOCK", "0.6"))
+const CLOCK_SPIN = 0.2
+const IDLE_GAP = 5.0
+const MAX_CLOCK_SEEN = Ref(0.0)     # on this worker, in MHz
+const LAST_MEASURED = Ref(0.0)      # on this worker, time()
 
 ############################################################################################
 
@@ -483,8 +507,12 @@ function sm_clock()
 end
 
 # a time normalized to the reference clock `ref` (see GK_RANK); unchanged without a reference
-# (ranking by time) or without a clock
-normalize_time(t, clock, ref) = (isnan(ref) || isnan(clock)) ? t : t * clock / ref
+# (ranking by time), without a clock, or with a clock below half the reference. The RTX 6000
+# Ada sometimes reports its idle clock of 210 MHz right after a measurement: normalized, such
+# a measurement looked 15 times faster, became a TC's best, and the filters then rejected
+# nearly every other configuration as slow (TC34, 2 December: 778 of 779). Left unnormalized,
+# such a measurement only counts as slower than it may be, as when ranking by time.
+normalize_time(t, clock, ref) = (isnan(ref) || isnan(clock) || clock < ref / 2) ? t : t * clock / ref
 
 # the SM clock of the fastest of a series of measurements
 clock_of_best(times, clocks) = length(clocks) == length(times) && !isempty(times) ? clocks[argmin(times)] : NaN
@@ -557,6 +585,40 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         synchronize()
     end
 
+    # idle-clock measurements (see GK_CLOCK_CHECK): run the kernel for a moment to raise the
+    # GPU's clock, after a while without measuring, and measure again when the clock read
+    # after a measurement is far below the highest seen
+    function spin()
+        t0 = time()
+        while time() - t0 < CLOCK_SPIN
+            execute(problem, data...; args...)
+            synchronize()
+        end
+    end
+    spinning = 0.0
+    if CLOCK_CHECK && time() - LAST_MEASURED[] > IDLE_GAP
+        spinning += @elapsed spin()
+    end
+    # one measurement (`measure` returns a time) and the SM clock right after it
+    function checked(measure)
+        local t, c
+        for attempt in 1:3
+            t = measure()
+            c = sm_clock()
+            LAST_MEASURED[] = time()
+            (!CLOCK_CHECK || isnan(c) || c >= LOW_CLOCK * MAX_CLOCK_SEEN[]) && break
+            if attempt == 3
+                @warn "SM clock still at $c MHz (highest seen: $(MAX_CLOCK_SEEN[]) MHz) after measuring three times"
+                break
+            end
+            @info "SM clock at $c MHz (highest seen: $(MAX_CLOCK_SEEN[]) MHz) after a measurement of $(prettytime(t)): measuring again"
+            spinning += @elapsed spin()
+        end
+        isnan(c) || (MAX_CLOCK_SEEN[] = max(MAX_CLOCK_SEEN[], c))
+        return t, c
+    end
+    profiled() = device_time(CUDA.@profile concurrent=false execute(problem, data...; args...))
+
     # first measurement: check if the configuration is even worth measuring; with a reference
     # clock (GK_RANK=cycles), on times normalized to it, and the event time returned is too
     measurements = Float64[]
@@ -568,29 +630,29 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # with CUDA events (see GK_FILTER), the faster of two runs; not part of the
         # measurements, which come from the profiler only
         filtering = @elapsed begin
-            event_raw = min(CUDA.@elapsed(execute(problem, data...; args...)),
-                            CUDA.@elapsed(execute(problem, data...; args...)))
+            event_raw, event_clock = checked() do
+                min(CUDA.@elapsed(execute(problem, data...; args...)),
+                    CUDA.@elapsed(execute(problem, data...; args...)))
+            end
         end
-        event_clock = sm_clock()
         event_time = normalize_time(event_raw, event_clock, ref_clock)
     end
     if filter == "events"
         if event_time > max_time
             @info "Configuration is too slow: $(prettytime(event_time)) (events) > $(prettytime(max_time))"
-            return "slow", [event_raw], slow_result(), (; filtering), event_time, [event_clock]
+            return "slow", [event_raw], slow_result(), (; filtering, spinning), event_time, [event_clock]
         end
     else
         measuring = @elapsed begin
-            prof = CUDA.@profile concurrent=false execute(problem, data...; args...)
-            cur_time = device_time(prof)
+            cur_time, clock = checked(profiled)
         end
         push!(measurements, cur_time)
-        push!(clocks, sm_clock())
+        push!(clocks, clock)
         if normalize_time(cur_time, last(clocks), ref_clock) > max_time
             @info "Configuration is too slow"
             event_raw === nothing ||
                 @info "Filter check: events $(event_raw) s, profiler $(cur_time) s, ratio $(event_raw / cur_time) (slow, one profiler measurement)"
-            return "slow", measurements, slow_result(), (; filtering, measuring), event_time, clocks
+            return "slow", measurements, slow_result(), (; filtering, measuring, spinning), event_time, clocks
         end
     end
 
@@ -617,10 +679,9 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
     # subsequent measurements: keep going until time doesn't improve
     measuring += @elapsed begin
         while need_more_measurements(measurements)
-            prof = CUDA.@profile concurrent=false execute(problem, data...; args...)
-            cur_time = device_time(prof)
+            cur_time, clock = checked(profiled)
             push!(measurements, cur_time)
-            push!(clocks, sm_clock())
+            push!(clocks, clock)
         end
     end
 
@@ -630,7 +691,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # the evidence that the events filter is safe: events vs profiler, per configuration
         @info "Filter check: events $(event_raw) s, profiler $(minimum(measurements)) s, ratio $(event_raw / minimum(measurements))"
     end
-    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying, verifying), event_time, clocks
+    return "success", measurements, result, (; warmup, filtering, initializing, settling, measuring, copying, verifying, spinning), event_time, clocks
 end
 
 function get_MNK(extents, modes)
@@ -712,7 +773,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     for r in 1:BENCHMARK_SAMPLES, j in 0:length(variants)-1
         v = variants[mod1(r + j, length(variants))]
         # pause, longer after long runs, and wait out any throttling
-        sleep(BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(v.times) ? 0.0 : last(v.times)))
+        pause = benchmark_pause(v.times)
+        pause > 0 && sleep(pause)
         wait_if_throttling()
         prof = CUDA.@profile concurrent=false v.run()
         push!(v.times, device_time(prof))
@@ -759,7 +821,10 @@ function benchmark_configs(all_configs)
         # median clock)
         key = if RANK == "cycles" && hasproperty(configs, :sm_clock) && any(!isnan, configs.sm_clock)
             median_clock = median(filter(!isnan, configs.sm_clock))
-            [t * (isnan(c) ? median_clock : c) for (t, c) in zip(configs.time, configs.sm_clock)]
+            max_clock = maximum(filter(!isnan, configs.sm_clock))
+            # (a clock below half the highest counts as the highest, see normalize_time)
+            [t * (isnan(c) ? median_clock : c < max_clock / 2 ? max_clock : c)
+             for (t, c) in zip(configs.time, configs.sm_clock)]
         else
             configs.time
         end
@@ -935,7 +1000,8 @@ function main()
                     measurements = []
                     clocks = Float64[]     # the SM clock after every measurement (see sm_clock)
                     while need_more_measurements(measurements)
-                        sleep(BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(measurements) ? 0.0 : last(measurements)))
+                        pause = benchmark_pause(measurements)
+                        pause > 0 && sleep(pause)
                         wait_if_throttling()
                         prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
                         cur_time = device_time(prof)
