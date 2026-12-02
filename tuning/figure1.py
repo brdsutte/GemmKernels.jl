@@ -19,7 +19,9 @@ In a label, "\\n" starts a new line.
       --baseline gett --out figure1-gett
 
 --baseline gett (the default, as in the paper) compares with cuTENSOR with its GETT algorithm
-forced, own with cuTENSOR's own choice of algorithm. Writes OUT.pdf and OUT.png, and prints
+forced, own with cuTENSOR's own choice of algorithm. --subject own (default: ours) plots
+cuTENSOR's own choice instead of our kernels, e.g. relative to GETT forced, to show how much
+forcing GETT costs cuTENSOR. Writes OUT.pdf and OUT.png, and prints
 the relative performances and both geometric means per GPU.
 
 Needs: pandas, matplotlib, seaborn, and pyarrow for partial sweeps.
@@ -106,6 +108,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("gpus", nargs="+", metavar="LABEL=PATH")
     ap.add_argument("--baseline", choices=["gett", "own"], default="gett")
+    ap.add_argument("--subject", choices=["ours", "own", "gett"], default="ours")
     ap.add_argument("--out", default="figure1")
     ap.add_argument("--width", type=float, default=None, help="figure width in inches")
     ap.add_argument("--height", type=float, default=3.0, help="figure height in inches")
@@ -120,8 +123,8 @@ def main():
             sys.exit(f"expected LABEL=PATH, got {spec!r}")
         label = label.replace("\\n", "\n")
         df = load(path)
-        df = df[np.isfinite(df.ours) & np.isfinite(df[args.baseline])]
-        df["rel"] = df[args.baseline] / df.ours
+        df = df[np.isfinite(df[args.subject]) & np.isfinite(df[args.baseline])]
+        df["rel"] = df[args.baseline] / df[args.subject]
         df["gpu"] = label
         df["group"] = df.tc.map(group_of)
         frames.append(df)
@@ -140,21 +143,23 @@ def main():
     sns.swarmplot(data=data, x="gpu", y="rel", hue="group", order=labels, hue_order=hue_order,
                   palette=palette, size=3.2, ax=ax, legend=False, warn_thresh=1)
 
-    print(f"performance relative to cuTENSOR ({'GETT forced' if args.baseline == 'gett' else 'its own choice'})")
+    what = {"ours": "our kernels", "own": "cuTENSOR (own choice)", "gett": "cuTENSOR (GETT forced)"}
+    print(f"performance of {what[args.subject]} relative to {what[args.baseline]}")
     for i, label in enumerate(labels):
         rel = data[data.gpu == label].rel
         gm1, gm2 = geomean(rel), geomean(np.maximum(1.0, rel))
-        ax.hlines(gm1, i - 0.32, i + 0.32, colors="grey", linestyles=(0, (2, 2)), linewidth=1, zorder=0)
-        ax.hlines(gm2, i - 0.32, i + 0.32, colors="tab:red", linestyles=(0, (1, 1.5)), linewidth=1,
+        ax.hlines(gm1, i - 0.42, i + 0.42, colors="grey", linestyles=(0, (2, 2)), linewidth=1, zorder=0)
+        ax.hlines(gm2, i - 0.42, i + 0.42, colors="tab:red", linestyles=(0, (1, 1.5)), linewidth=1,
                   alpha=0.7, zorder=0)
-        ax.text(i - 0.34, gm1, f"{100 * gm1:.0f}%", ha="right", va="center", fontsize=6, color="grey")
-        ax.text(i + 0.34, gm2, f"{100 * gm2:.0f}%", ha="left", va="center", fontsize=6, color="tab:red")
+        ax.text(i - 0.44, gm1, f"{100 * gm1:.0f}%", ha="right", va="center", fontsize=6, color="grey")
+        ax.text(i + 0.44, gm2, f"{100 * gm2:.0f}%", ha="left", va="center", fontsize=6, color="tab:red")
         name = label.replace("\n", " ")
         print(f"  {name}: {len(rel)} TCs, GM1 = {100 * gm1:.1f}%, GM2 = {100 * gm2:.1f}%, "
               f"min {100 * rel.min():.1f}%, max {100 * rel.max():.1f}%")
 
     ax.set_xlabel("")
-    ax.set_ylabel("Performance relative to cuTENSOR", fontsize=7)
+    ax.set_ylabel("Performance relative to cuTENSOR" if args.subject == "ours" else
+                  f"Performance of {what[args.subject]}\nrelative to {what[args.baseline]}", fontsize=7)
     ax.yaxis.set_major_locator(mticker.FixedLocator([0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50]))
     ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda y, _: f"{100 * y:.0f}%"))
     ax.yaxis.set_minor_locator(mticker.NullLocator())
@@ -163,7 +168,7 @@ def main():
         ax.set_ylim(args.ylim[0] / 100, args.ylim[1] / 100)
     else:
         ax.set_ylim(min(0.45, low / 1.3), max(5.5, high * 1.3))
-    ax.set_xlim(-0.6, len(labels) - 0.4)
+    ax.set_xlim(-0.75, len(labels) - 0.25)
     ax.tick_params(labelsize=6)
     ax.grid(axis="y", color="white", linewidth=0.8)
     ax.set_facecolor("#eaeaf2")
