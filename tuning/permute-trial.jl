@@ -75,7 +75,7 @@ MODE == "times" && @eval function times(path, out)
     for (i, v) in enumerate(JSON.parsefile(path))
         ext = v["extents"]
         for op in ("A", "B")
-            op in v["permuted"] || continue
+            occursin(op, v["permuted"]) || continue
             from, to = Int.(v[op]), Int.(v[op * "_to"])
             src = CUDA.rand(Float16, Tuple(ext[from]))
             dst = CuArray{Float16}(undef, Tuple(ext[to]))
