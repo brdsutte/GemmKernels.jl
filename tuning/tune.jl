@@ -170,10 +170,9 @@ const BENCHMARK_SAMPLES = 5
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
 # GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
 # Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
-# (1 December), and with unlocked clocks they let the GPU drop its clock: the RTX 2080 Ti ran
-# nearly all of phase 3 at its base clock of 1350 MHz, while the sweep's best measurements ran
-# at up to 1950 MHz (2 December). With locked clocks they only cost time. Default: no pause
-# (until 2 December: 0.2 s plus 3 times the previous run time).
+# (1 December), so they only cost time. (The RTX 2080 Ti ran most of phase 3 at its base clock
+# of 1350 MHz with and without them, 2 December.) Default: no pause (until 2 December: 0.2 s
+# plus 3 times the previous run time).
 const BENCHMARK_PAUSE = parse(Float64, get(ENV, "GK_BENCHMARK_PAUSE", "0"))
 const BENCHMARK_COOLING = parse(Float64, get(ENV, "GK_BENCHMARK_COOLING", "0"))
 benchmark_pause(times) = BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(times) ? 0.0 : last(times))
@@ -1311,7 +1310,7 @@ function main()
             for config in iter
                 hasproperty(config, :SPLIT_K) && config.SPLIT_K != 1 && continue
                 (config.BLOCK_M in (64, 128) && config.BLOCK_N in (64, 128) &&
-                 config.BLOCK_K in (32, 64)) || continue
+                 config.BLOCK_K in (32, 64) && config.WARPS_M * config.WARPS_N >= 4) || continue
                 precheck_config(config; max_shmem) === nothing || continue
                 push!(candidates, config)
                 length(candidates) == n && break
@@ -1322,7 +1321,11 @@ function main()
 
     # Warm up a new worker: compile (and on the measurement worker, measure and verify) one
     # configuration, so that compiling the tuner's own code happens before the problem's clock
-    # starts. Returns the configuration used, or nothing if none of the candidates compiled.
+    # starts. Returns the configuration used, or nothing if none of the candidates compiled (or,
+    # on the measurement worker, was measured in full). The measurement worker measures with
+    # the sweep's limit (3 times cuTENSOR's time), and tries the next candidate if a candidate
+    # is too slow for it: without a limit, a candidate that took 17.9 s per run on TC22 kept the
+    # RTX 2080 Ti busy for 2.5 minutes (2 December).
     function warm_up(worker, problem, candidates; measure)
         for config in candidates
             _, status = @something(
@@ -1330,10 +1333,11 @@ function main()
                 error("Time-out preparing a configuration to warm up worker $worker"))
             status == "success" || continue
             if measure
-                @something(
-                    remotecall_until(measure_config, worker, problem, config, Inf, FILTER, false,
-                                     reference_results[problem]; timeout=COMPILE_TIME_LIMIT),
+                _, (status,) = @something(
+                    remotecall_until(measure_config, worker, problem, config, 3 * baseline_performances[problem],
+                                     FILTER, false, reference_results[problem]; timeout=COMPILE_TIME_LIMIT),
                     error("Time-out measuring a configuration to warm up worker $worker"))
+                status == "success" || continue
             end
             return config
         end
