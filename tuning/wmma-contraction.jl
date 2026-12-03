@@ -263,18 +263,30 @@ end
 # (and profile-best.jl) in their own process, which measured permuted configurations with the
 # default variant before (3 December 2026: TC14's best on the RTX 2080 Ti, 928 μs in the sweep
 # with the two-element kernel, came out at 1015 μs in phase 3).
+# Since the variants are kept per size (4 December 2026), this chooses for the unpadded
+# operands (the size the configurations with EDGE = partial or partialk permute, logged; `data`
+# is padded to the largest padding, which no configuration permutes), and the configurations
+# padded otherwise get theirs chosen when they first permute (PERMUTE_CHOOSE, turned on below),
+# in their warm-up run.
 function choose_permutations!(problem, data)
     isdefined(GemmKernels.Tensors, :choose_permute_variant!) || return
+    D, A, B = problem.modes
     for (op, x, perm) in permuted_operands(problem, data)
+        ext = Tuple(problem.extents[op == "A" ? A : B])
+        isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) && (x = Configs.padded_view(x, ext))
         dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
         try
             timed = GemmKernels.Tensors.choose_permute_variant!(dst, x, perm)
-            @info "Permuting $op of $(problem.name): " * join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", ")
+            @info "Permuting $op of $(problem.name) ($(join(size(x), "×"))): " * join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", ")
         finally
             CUDA.unsafe_free!(dst)
         end
     end
 end
+
+# the tuner's processes choose the permutation kernel's variant for every size they permute
+# (see choose_permutations!)
+isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) && (GemmKernels.Tensors.PERMUTE_CHOOSE[] = true)
 
 # The time of permuting A and B into GEMM order (Tensors.permute_tensor!, as ALGO_TGETT does),
 # on the measurement worker's data for the problem (allocated by prepare_problem, padded to the

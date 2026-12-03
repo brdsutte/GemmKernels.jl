@@ -77,18 +77,39 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             dst = similar(src)
             @test launched(dst, src, (2, 4, 1, 3), merged)[1:2] == (:q, (2, 4))
             @test launched(dst, src, (2, 4, 1, 3), Tensors.PERMUTE_VARIANT_DEFAULT)[1:2] == (:tiled, (2,))
-            # the choice: the fastest variant, kept per element type and permutation, used by default
+            # the choice: the fastest variant, kept per element type, permutation and size, used
+            # by default; it leaves dst permuted
+            key = (Float16, (2, 4, 1, 3), size(src))
+            fill!(dst, 0)
             timed = Tensors.choose_permute_variant!(dst, src, (2, 4, 1, 3))
+            @test Array(dst) == permutedims(Array(src), (2, 4, 1, 3))
             @test length(timed) >= 4 && issorted(last.(timed)) && all(t -> t > 0, last.(timed))
-            @test Tensors.PERMUTE_VARIANT[(Float16, (2, 4, 1, 3))] == first(first(timed))
+            @test Tensors.PERMUTE_VARIANT[key] == first(first(timed))
             fill!(dst, 0)
             Tensors.permute_tensor!(dst, src, (2, 4, 1, 3))
             @test Array(dst) == permutedims(Array(src), (2, 4, 1, 3))
-            delete!(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3)))
+            delete!(Tensors.PERMUTE_VARIANT, key)
+            # another size of the same permutation has no choice of its own
+            src2 = CUDA.rand(Float16, 64, 72, 72, 72)
+            @test !haskey(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3), size(src2)))
+            # with PERMUTE_CHOOSE, permute_tensor! chooses for a size without a choice, once
+            dst2 = CuArray{Float16}(undef, 72, 72, 64, 72)
+            Tensors.PERMUTE_CHOOSE[] = true
+            try
+                Tensors.permute_tensor!(dst2, src2, (2, 4, 1, 3))
+                @test haskey(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3), size(src2)))
+                @test Array(dst2) == permutedims(Array(src2), (2, 4, 1, 3))
+                fill!(dst2, 0)
+                Tensors.permute_tensor!(dst2, src2, (2, 4, 1, 3))
+                @test Array(dst2) == permutedims(Array(src2), (2, 4, 1, 3))
+            finally
+                Tensors.PERMUTE_CHOOSE[] = false
+                delete!(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3), size(src2)))
+            end
             # rows only: the default, timed
             src = CUDA.rand(Float16, 8, 6, 2)
             @test first.(Tensors.choose_permute_variant!(similar(src, 8, 2, 6), src, (1, 3, 2))) == [Tensors.PERMUTE_VARIANT_DEFAULT]
-            delete!(Tensors.PERMUTE_VARIANT, (Float16, (1, 3, 2)))
+            delete!(Tensors.PERMUTE_VARIANT, (Float16, (1, 3, 2), size(src)))
         end
 
         @testcase "permute_tensor! $T $(size) $perm" for T in (Float32, Float64),

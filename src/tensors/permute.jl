@@ -338,8 +338,8 @@ function permute_tile_shape(e1, eq, elsize)
     best
 end
 
-# The variant of the tiled transpose per permutation (element type and permutation as given to
-# permute_tensor!), as choose_permute_variant! measured fastest: whether to take dst's leading
+# The variant of the tiled transpose per permutation (element type, permutation as given to
+# permute_tensor!, and src's size), as choose_permute_variant! measured fastest: whether to take dst's leading
 # modes together (qmerge, permute_tiled_q_kernel), the rule for the tile shape (:square, 64 x 64
 # unless 32 x 32 wastes clearly fewer threads; :cost, permute_tile_shape), and whether to copy two
 # elements per thread (pairs, permute_tiled_pairs_kernel). A permutation not in it gets the
@@ -349,8 +349,16 @@ end
 # block per SM) took 1.4 times as long on both GPUs, and TC20's and TC30's B 1.1-1.2 times: no
 # one variant is best everywhere. Per process: the tuner's measurement worker chooses before
 # it times a problem's permutations (tuning/wmma-contraction.jl).
+# Per size too: the tuner chose on its padded data (TCCG TC14's B 320 x 320 x 512 instead of
+# 312 x 312 x 296, 411 instead of 252 μs on the RTX 2080 Ti), and a configuration permutes the
+# tensor at its own padding (none for EDGE = partial), for which another variant can be
+# fastest (TC28's A: 465 μs with square tiles, 319 μs with cost-chosen ones; p8, 3 December
+# 2026). With PERMUTE_CHOOSE[] (off by default; the tuner turns it on), permute_tensor! chooses
+# the first time it permutes a size without a variant (choose_permute_variant!: about 10
+# permutations, so not in a timed run: the tuner warms up every configuration first).
 const PERMUTE_VARIANT_DEFAULT = (qmerge = false, shape = :square, pairs = false)
-const PERMUTE_VARIANT = Dict{Tuple{DataType, Tuple}, typeof(PERMUTE_VARIANT_DEFAULT)}()
+const PERMUTE_VARIANT = Dict{Tuple{DataType, Tuple, Tuple}, typeof(PERMUTE_VARIANT_DEFAULT)}()
+const PERMUTE_CHOOSE = Ref(false)
 
 # the square tiles' rule (64 x 64, unless 32 x 32 ones waste clearly fewer threads on partial
 # tiles: extents such as 72, 56% of a 32 x 32 tile's threads busy, 32% of a 64 x 64 one's)
@@ -377,12 +385,12 @@ export choose_permute_variant!
 
 Times `permute_tensor!(dst, src, perm)` with each variant of the tiled transpose that applies
 (dst's leading modes merged or not, square or cost-chosen tiles, one or two elements per
-thread), and keeps the fastest for this element type and permutation (PERMUTE_VARIANT), which
-permute_tensor! then uses by default. Returns the variants and their times in seconds, fastest
+thread), and keeps the fastest for this element type, permutation and size of `src`
+(PERMUTE_VARIANT), which permute_tensor! then uses by default. Leaves `dst` permuted. Returns the variants and their times in seconds, fastest
 first (only the default for permutations without the tiled transpose).
 """
 function choose_permute_variant!(dst::AbstractArray{T}, src::AbstractArray{T}, perm; runs = 5) where T
-    key = (T, Tuple(Int.(perm)))
+    key = (T, Tuple(Int.(perm)), size(src))
     timed = Tuple{typeof(PERMUTE_VARIANT_DEFAULT), Float64}[]
     seen = Set{Any}()
     for qmerge in (false, true), shape in (:square, :cost), pairs in (false, true)
@@ -409,14 +417,21 @@ export permute_tensor!
 `dst = permutedims(src, perm)` for dense column-major arrays on the GPU (CuArrays, or contiguous
 views and reshapes of them), reading and writing contiguously (see above). `perm` is a
 permutation of `1:N`, as for `permutedims`. `variant`: of the tiled transpose (see
-PERMUTE_VARIANT; by default, as choose_permute_variant! chose for this element type and
-permutation). With `dry = true`, launches nothing and returns what it would launch for the
+PERMUTE_VARIANT; by default, as choose_permute_variant! chose for this element type,
+permutation and size, and with PERMUTE_CHOOSE[], chosen now if it has not been). With `dry = true`, launches nothing and returns what it would launch for the
 tiled transpose (kernel, tile shape), or `nothing`.
 """
 function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
                          variant = nothing, dry::Bool = false) where {T,N}
     perm = Tuple(Int.(perm))
-    variant === nothing && (variant = get(PERMUTE_VARIANT, (T, perm), PERMUTE_VARIANT_DEFAULT))
+    if variant === nothing
+        key = (T, perm, size(src))
+        if !dry && PERMUTE_CHOOSE[] && !haskey(PERMUTE_VARIANT, key) && size(dst) == ntuple(i -> size(src, perm[i]), N)
+            choose_permute_variant!(dst, src, perm)   # leaves dst permuted
+            return dst
+        end
+        variant = get(PERMUTE_VARIANT, key, PERMUTE_VARIANT_DEFAULT)
+    end
     length(perm) == N && isperm(perm) || throw(ArgumentError("$perm is not a permutation of 1:$N"))
     size(dst) == ntuple(i -> size(src, perm[i]), N) ||
         throw(DimensionMismatch("dst has size $(size(dst)), not $(ntuple(i -> size(src, perm[i]), N)) = permutedims(src, $perm)"))

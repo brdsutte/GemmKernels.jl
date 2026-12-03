@@ -9,7 +9,8 @@
 #   julia +1.11 --project=tuning tuning/try-variants.jl <thesis configs.arrow> [TCs] [out.csv] [set]
 #
 # TCs defaults to 9,10,11,12,13,14,19,20,22,24. With set = gap, see gap_variants (given a
-# sweep's configs.arrow, the fastest configuration per TC), likewise set = partialk. With set =
+# sweep's configs.arrow, the fastest configuration per TC), likewise set = partialk and
+# set = permute. With set =
 # indexing, the variants are instead
 # the thesis configuration, the same with pipelined_async_3, and the best variant found so
 # far for TC12/20/22/24, each with both address arithmetics of the GETT layouts
@@ -143,6 +144,16 @@ function partialk_variants(tc, base)
     return list
 end
 
+# set = permute (4 December 2026): a sweep's best configuration per TC with the variant of the
+# permutation kernel chosen for the size it permutes (as the tuner does now), the one chosen on
+# the problem's data padded to the largest padding (as the tuner did; TCCG TC14's B: 320 × 320
+# × 512 instead of 312 × 312 × 296), and the default. The same configuration for TCs whose best
+# permutes nothing.
+permute_variants(tc, base) = Any[v("best, permutation chosen for its size"; PERMVAR = "size"),
+                                 v("best, permutation chosen on the padded data"; PERMVAR = "padded"),
+                                 v("best, default permutation"; PERMVAR = "default"),
+                                 v("best, permutation chosen for its size (again)"; PERMVAR = "size")]
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -196,6 +207,8 @@ const WORKER_CODE = quote
             GemmKernels.Tensors.OVERRIDE_do_override = false
             isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = nothing)
         end
+        # set = permute: which variant of the permutation kernel (see set_permute_variants!)
+        haskey(config, :PERMVAR) && set_permute_variants!(problem, data, params, args.plan, config.PERMVAR)
         initialize_data(problem, data...; params...)
         valid = true
         for _ in 1:3
@@ -211,6 +224,39 @@ const WORKER_CODE = quote
             ""
         end
         return (:ok, (valid, regs))
+    end
+
+    # Set the variant of the permutation kernel for the tensors this configuration permutes (at
+    # its own padding): how = "size", the fastest for that size; "padded", the one chosen on the
+    # problem's data, padded to the largest padding (what the tuner used until 4 December 2026);
+    # "default", PERMUTE_VARIANT_DEFAULT. Logs the times of every variant.
+    function set_permute_variants!(problem, data, params, plan, how)
+        T = GemmKernels.Tensors
+        D, A, B = problem.modes
+        padded = Configs.pad_extents(problem.extents, problem.modes,
+                                     Configs.padding_multiples(params.BLOCK_M, params.BLOCK_N, params.BLOCK_K, params.EDGE))
+        for (op, x, modes, perm) in (("A", data[1], A, plan.permA), ("B", data[2], B, plan.permB))
+            perm === nothing && continue
+            perm = Tuple(Int.(perm))
+            src = Configs.padded_view(x, Tuple(padded[modes]))
+            key = (eltype(x), perm, size(src))
+            choose(y) = let dst = CuArray{eltype(y)}(undef, ntuple(i -> size(y, perm[i]), ndims(y)))
+                try
+                    timed = T.choose_permute_variant!(dst, y, perm)
+                    println(stderr, "      $op ($(join(size(y), "×"))): ", join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", "))
+                    copyto!(vec(dst), vec(y))   # a plain copy of as many elements, for comparison
+                    synchronize()
+                    tc = minimum(CUDA.@elapsed(copyto!(vec(dst), vec(y))) for _ in 1:5)
+                    println(stderr, "      $op ($(join(size(y), "×"))): a copy, $(round(1e6 * tc; digits = 1)) μs")
+                    T.PERMUTE_VARIANT[(eltype(y), perm, size(y))]
+                finally
+                    CUDA.unsafe_free!(dst)
+                end
+            end
+            v = how == "size" ? choose(src) : how == "padded" ? choose(x) : T.PERMUTE_VARIANT_DEFAULT
+            T.PERMUTE_VARIANT[key] = v
+            println(stderr, "      $op: permuting $(join(size(src), "×")) with $(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : "") ($how)")
+        end
     end
 
     function measure_variant(samples)
@@ -266,7 +312,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET in ("gap", "partialk") && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -279,6 +325,7 @@ function main()
         for var in (SET == "indexing" ? indexing_variants(tc) : SET == "edge" ? edge_variants(tc) :
                     SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
                     SET == "partialk" ? partialk_variants(tc, thesis) :
+                    SET == "permute" ? permute_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides) = var
             # a variant without its own number of parts keeps the configuration's (the sets

@@ -96,7 +96,9 @@ MODE == "times" && @eval function times(path, out)
             # the fastest variant of the permutation kernel (where this version has variants;
             # permute_tensor_us above is the default variant's)
             t_best, best = if isdefined(GemmKernels.Tensors, :choose_permute_variant!)
-                key = (Float16, perm)
+                # keyed by size too since PERMUTE_CHOOSE (4 December 2026)
+                key = isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) ? (Float16, Tuple(Int.(perm)), size(src)) :
+                                                                         (Float16, perm)
                 delete!(GemmKernels.Tensors.PERMUTE_VARIANT, key)
                 t_default = best_time(() -> GemmKernels.Tensors.permute_tensor!(dst, src, perm))
                 GemmKernels.Tensors.choose_permute_variant!(dst, src, perm)
