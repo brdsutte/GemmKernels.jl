@@ -103,12 +103,26 @@ mutable struct ContractionPlan
             β = desc.computeType(β)
 
             # D = α ⋅ opA(A) ⋅ opB(B) + β ⋅ opC(C), as in cuTENSOR: α scales the result of the
-            # elementwise operation, not its input.
+            # elementwise operation, not its input. Scaling every fragment of A as it is loaded
+            # from shared memory took 4 HMUL2 per fragment, 22% of the instructions of the
+            # tuner's best kernel for TCCG TC12 on the RTX 4070 (α = 2; 3 December 2026), where
+            # cuTENSOR scales the accumulators once, in the epilogue. So: no scaling for α = 1;
+            # with β = 0 (C adds nothing) and without split-K (whose partial tiles are summed
+            # after the transform), the accumulators are scaled before they are stored, in their
+            # own type (more accurate, too); otherwise A's fragments as before.
+            transf_a, transf_d = if isone(α)
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise()
+            elseif iszero(β) && splitK == 1
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise(x -> oftype(x, α) * x)
+            else
+                Transform.Elementwise(x -> α * unaryOpA(x)), Transform.Elementwise()
+            end
             matmulPlan = GemmKernels.plan_matmul(
                 algorithmPlan.gemmConf, a, b, c, d;
-                transform_shared_to_regs_a = Transform.Elementwise(x -> α * unaryOpA(x)),
+                transform_shared_to_regs_a = transf_a,
                 transform_shared_to_regs_b = Transform.Elementwise(x -> unaryOpB(x)),
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
+                transform_regs_to_shared_d = transf_d,
                 transform_shared_to_global_d = Transform.Elementwise(x -> unaryOpD(x)),
                 kernel, split_k = splitK)
 
