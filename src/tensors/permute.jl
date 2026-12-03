@@ -51,13 +51,13 @@ const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 end
 
 # grid: one block per TILE x TILE tile, numbered with the tile along src's mode 1 fastest, then
-# the tile along mode q (dst's mode 1), then the combination of the other modes, in dst's order
-# of them (`order`). So the blocks that run at the same time cover one stretch of dst, and
-# write its rows one after the other. Numbered the other way round (the other modes fastest),
-# each 32-byte sector of dst was written in parts by blocks that ran far apart, and evicted
-# from L2 in between, which wrote 4.6 times the tensor to DRAM for TCCG TC28 on an RTX 2080 Ti;
-# with the other modes in src's order still 3.4 times (3 December 2026). (src's reads stay
-# within a block's tile, along mode q.)
+# the tile along mode q (dst's mode 1), then the combination of the other modes, in the order
+# `order` gives (src's). So the blocks that run at the same time cover one stretch of both
+# tensors: numbered the other way round (the other modes fastest), each 32-byte sector of dst
+# was written in parts by blocks that ran far apart, and evicted from L2 in between, which
+# wrote 4.6 times the tensor to DRAM for TCCG TC28 on an RTX 2080 Ti (3 December 2026).
+# Visiting the other modes in dst's order instead made the permutations of TC14, TC20 and TC28
+# 1.2-1.8 times slower on both GPUs (3 December), so src's order it is.
 function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
                               dstride::NTuple{N,Int32}, q::Int, order::NTuple{N,Int},
                               tiles1::Int32, tilesq::Int32, ::Val{TILE}) where {N, TILE}
@@ -209,8 +209,8 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm)
         tilesq = cld(mext[q], tile)
         blocks = tiles1 * tilesq * rest
         blocks < typemax(Int32) || return permutedims!(dst, src, perm)
-        # the other modes in dst's order: mperm lists src's modes as dst visits them
-        order = ntuple(j -> mperm[j], M)
+        # the other modes in src's order (see permute_tiled_kernel)
+        order = ntuple(identity, M)
         @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_kernel(
             dst, src, ext32, sstride32, dstride32, q, order, Int32(tiles1), Int32(tilesq), Val(tile))
     end

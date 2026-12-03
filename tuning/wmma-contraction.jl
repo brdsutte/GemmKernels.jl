@@ -410,7 +410,8 @@ function precheck_padded(config, multiples)
     cache = get!(() -> Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}(), task_local_storage(),
                  :precheck_padded)::Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}
     p = precheck_problem(config)
-    get!(() -> Configs.pad_extents(p.extents, p.modes, multiples), cache,
+    # (Configs.pad_extents returns a tuple)
+    get!(() -> collect(Int, Configs.pad_extents(p.extents, p.modes, multiples)), cache,
          (p.name, p.extents, multiples.M, multiples.N, multiples.K))
 end
 
