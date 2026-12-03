@@ -29,12 +29,17 @@ const PERMUTE_ROWS_PER_WARP = 4 # rows a warp copies in the first case
 const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 
 # the offsets in src and dst of the element whose indices in the modes other than `skip1` and
-# `skip2` are given by `rest` (0-based, counted over those modes in src order)
+# `skip2` are given by `rest` (0-based, counted over those modes in src order, or in the order
+# `order` gives: src's modes in the order they are visited)
+@inline permute_base(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                     dstride::NTuple{N,Int32}, skip1, skip2) where N =
+    permute_base(rest, ext, sstride, dstride, skip1, skip2, ntuple(identity, Val(N)))
 @inline function permute_base(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                              dstride::NTuple{N,Int32}, skip1, skip2) where N
+                              dstride::NTuple{N,Int32}, skip1, skip2, order::NTuple{N,Int}) where N
     src_off = 0I32
     dst_off = 0I32
-    for i in 1:N
+    for k in 1:N
+        i = @inbounds order[k]
         (i == skip1 || i == skip2) && continue
         e = @inbounds ext[i]
         idx = rest % e
@@ -46,14 +51,16 @@ const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 end
 
 # grid: one block per TILE x TILE tile, numbered with the tile along src's mode 1 fastest, then
-# the tile along mode q (dst's mode 1), then the combination of the other modes. So the blocks
-# that run at the same time cover one stretch of both tensors: numbered the other way round
-# (the other modes fastest), each 32-byte sector of dst was written in parts by blocks that ran
-# far apart, and evicted from L2 in between, which wrote 4.6 times the tensor to DRAM for TCCG
-# TC28 on an RTX 2080 Ti (3 December 2026).
+# the tile along mode q (dst's mode 1), then the combination of the other modes, in dst's order
+# of them (`order`). So the blocks that run at the same time cover one stretch of dst, and
+# write its rows one after the other. Numbered the other way round (the other modes fastest),
+# each 32-byte sector of dst was written in parts by blocks that ran far apart, and evicted
+# from L2 in between, which wrote 4.6 times the tensor to DRAM for TCCG TC28 on an RTX 2080 Ti;
+# with the other modes in src's order still 3.4 times (3 December 2026). (src's reads stay
+# within a block's tile, along mode q.)
 function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                              dstride::NTuple{N,Int32}, q::Int, tiles1::Int32, tilesq::Int32,
-                              ::Val{TILE}) where {N, TILE}
+                              dstride::NTuple{N,Int32}, q::Int, order::NTuple{N,Int},
+                              tiles1::Int32, tilesq::Int32, ::Val{TILE}) where {N, TILE}
     T = eltype(dst)
     # pad the tile's columns by 4 bytes, so that reading a row of it is free of bank conflicts
     tile = CuStaticSharedArray(T, (TILE + max(1, 4 ÷ sizeof(T)), TILE))
@@ -62,7 +69,7 @@ function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,
     b ÷= tiles1
     tq = (b % tilesq) * Int32(TILE)
     rest = b ÷ tilesq
-    src_base, dst_base = permute_base(rest, ext, sstride, dstride, 1, q)
+    src_base, dst_base = permute_base(rest, ext, sstride, dstride, 1, q, order)
     tx = threadIdx().x          # 1:32
     ty = threadIdx().y          # 1:PERMUTE_ROWS
     e1 = @inbounds ext[1]
@@ -202,8 +209,10 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm)
         tilesq = cld(mext[q], tile)
         blocks = tiles1 * tilesq * rest
         blocks < typemax(Int32) || return permutedims!(dst, src, perm)
+        # the other modes in dst's order: mperm lists src's modes as dst visits them
+        order = ntuple(j -> mperm[j], M)
         @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_kernel(
-            dst, src, ext32, sstride32, dstride32, q, Int32(tiles1), Int32(tilesq), Val(tile))
+            dst, src, ext32, sstride32, dstride32, q, order, Int32(tiles1), Int32(tilesq), Val(tile))
     end
     return dst
 end

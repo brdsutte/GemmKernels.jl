@@ -395,6 +395,25 @@ end
 # configuration.
 # Checked against the outcomes in four sweeps (November 2026 trial, February 2026,
 # December 2025): no configuration that compiled would have been rejected.
+# A configuration's problem (its modes parsed from the name) and padded extents, for
+# precheck_config: the cost model calls it for every layout it keeps (millions of times per TC,
+# on several threads), and parsing the name each time made the ranking on the RTX 4070, where
+# the async kernels need the modes, 2.4 times slower in the tuner than on its own (3 December
+# 2026). Cached per task, as the ranking's threads share nothing.
+function precheck_problem(config)
+    cache = get!(() -> Dict{Tuple{String, Vector{Int}}, ModelOrder.Problem}(), task_local_storage(),
+                 :precheck_problems)::Dict{Tuple{String, Vector{Int}}, ModelOrder.Problem}
+    key = (config.name, config.extents isa Vector{Int} ? config.extents : collect(Int, config.extents))
+    get!(() -> ModelOrder.Problem(config.name, key[2]), cache, key)
+end
+function precheck_padded(config, multiples)
+    cache = get!(() -> Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}(), task_local_storage(),
+                 :precheck_padded)::Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}
+    p = precheck_problem(config)
+    get!(() -> Configs.pad_extents(p.extents, p.modes, multiples), cache,
+         (p.name, p.extents, multiples.M, multiples.N, multiples.K))
+end
+
 function precheck_config(config; max_shmem)
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel_str) = config
     SPLIT_K = hasproperty(config, :SPLIT_K) ? config.SPLIT_K : 1
@@ -432,9 +451,9 @@ function precheck_config(config; max_shmem)
     # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
     if SPLIT_K != 1
         kernel_str in ("pipelined", "pipelined_ng") && return rejected
-        modes = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
-        padded = Configs.pad_extents(config.extents, modes, multiples)
-        k_tiles = prod(padded[intersect(modes[2], modes[3])]) ÷ BLOCK_K
+        p = precheck_problem(config)
+        padded = precheck_padded(config, multiples)
+        k_tiles = prod(padded[p.Kmodes]) ÷ BLOCK_K
         (SPLIT_K < 1 || SPLIT_K > k_tiles) && return rejected
         # each part computes cld(k_tiles, SPLIT_K) K-tiles, and the parts beyond K are empty:
         # when a smaller number of parts in the search space gives the same split, only that
@@ -447,9 +466,8 @@ function precheck_config(config; max_shmem)
     # than 2^31 elements
     INDEXING in ("default", "lean32") || return rejected
     if INDEXING == "lean32"
-        modes = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
-        padded = Configs.pad_extents(config.extents, modes, multiples)
-        any(m -> prod(padded[m]) > typemax(Int32), modes) && return rejected
+        padded = precheck_padded(config, multiples)
+        any(m -> prod(padded[m]) > typemax(Int32), precheck_problem(config).modes) && return rejected
     end
     # plan_matmul: shared memory. A and B are Float16, D is Float32. The shared layouts of A
     # and B are padded by 8 elements along their contiguous dimension (M or K for A, K or N for
@@ -473,7 +491,8 @@ function precheck_config(config; max_shmem)
     # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
     # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
     if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
-        p = ModelOrder.Problem(config.name, collect(config.extents))
+        # with a pre-permuted operand (PERMUTE), the kernel copies it in GEMM order
+        p = ModelOrder.permuted_problem(precheck_problem(config), PERMUTE)
         _, A, B = p.modes
         nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
         dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :
