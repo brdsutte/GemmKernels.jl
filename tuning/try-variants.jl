@@ -9,7 +9,8 @@
 #   julia +1.11 --project=tuning tuning/try-variants.jl <thesis configs.arrow> [TCs] [out.csv] [set]
 #
 # TCs defaults to 9,10,11,12,13,14,19,20,22,24. With set = gap, see gap_variants (given a
-# sweep's configs.arrow, the fastest configuration per TC). With set = indexing, the variants are instead
+# sweep's configs.arrow, the fastest configuration per TC), likewise set = partialk. With set =
+# indexing, the variants are instead
 # the thesis configuration, the same with pipelined_async_3, and the best variant found so
 # far for TC12/20/22/24, each with both address arithmetics of the GETT layouts
 # (INDEXING = default, lean32). With set = edge, the variants are the thesis configuration
@@ -128,6 +129,19 @@ edge_variants(tc) = Any[v("thesis, $e, $ix"; EDGE = e, INDEXING = ix)
 # α on the accumulators, and with other warp arrangements of the same block (larger warp tiles
 # load fewer fragments per MMA: our best TC12 kernel ran 64 × 16 warp tiles and executed 2.5
 # times cuBLAS's ldmatrix, whose warp tiles are 64 × 64)
+# set = partialk (3 December 2026): a sweep's best configuration per TC with partial K tiles
+# (EDGE = "partialk": K not padded, A and B load zeros beyond it), at its own BLOCK_K and at the
+# others; "duplicate" where K is a multiple of BLOCK_K (then it is the same as "partial")
+function partialk_variants(tc, base)
+    list = Any[v("best"), v("best, partial K tiles"; EDGE = "partialk")]
+    for bk in (16, 32, 64, 128)
+        bk == base.BLOCK_K && continue
+        push!(list, v("best, BLOCK_K $bk"; BLOCK_K = bk))
+        push!(list, v("best, BLOCK_K $bk, partial K tiles"; BLOCK_K = bk, EDGE = "partialk"))
+    end
+    return list
+end
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -248,7 +262,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET == "gap" && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -260,6 +274,7 @@ function main()
 
         for var in (SET == "indexing" ? indexing_variants(tc) : SET == "edge" ? edge_variants(tc) :
                     SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
+                    SET == "partialk" ? partialk_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides, split_k) = var
             config = merge(thesis, overrides)

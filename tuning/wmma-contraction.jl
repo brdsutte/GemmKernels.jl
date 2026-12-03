@@ -163,8 +163,11 @@ const INDEXING_VALUES = String.(strip.(split(get(ENV, "GK_INDEXING", "default,le
 # see GETTLayout.GETTLayoutMasked). Neither is faster for every contraction (with the thesis
 # configurations on an RTX 6000 Ada, "partial" made 9 of 11 TCCG contractions 4-27% faster, but
 # TC12 and TC13, which gain no tiles, 1-3% slower), so both are tuned (GK_EDGE; "pad"
-# restores the search space from before).
-const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial"), ',')))
+# restores the search space from before). "partialk": partial K tiles too (A and B load zeros
+# beyond K, see GETTLayout.GETTLayoutKMasked), so nothing is padded: TCCG TC9 is memory-bound,
+# and padding its K of 72 to 80 makes B 11% larger (3 December 2026). Tried only where K is not
+# a multiple of BLOCK_K (elsewhere precheck_config calls it a duplicate of "partial").
+const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial,partialk"), ',')))
 
 # Pre-permuted operands (the configurations' PERMUTE; ALGO_TGETT, see src/tensors/contraction.jl):
 # "none" (the GETT kernel reads A and B as they are), or "A", "B" or "AB": that operand is first
@@ -316,7 +319,43 @@ function model_order(problem)
     end
 end
 
+# Refinement (GK_REFINE=1): whenever a configuration becomes a problem's best (tune.jl calls
+# refine! then), its neighbours come next, before the model's order continues: the same
+# configuration with every other arrangement of its warps and with the other operator shapes.
+# The cost model rates the warp arrangements of a block alike, so in a 5-minute sweep the tuner
+# tried none of the 4-warp ones of TC12's best block on the RTX 4070 (the first came at position
+# 74,881 of the model's 200,000), whereas p5's best with 4 × 1 warps instead of 2 × 8 was 7%
+# faster (p9, 3 December 2026). Invalid neighbours cost only the pre-check, repeated ones
+# nothing (the tuner skips configurations it has seen).
+const REFINE = get(ENV, "GK_REFINE", "0") == "1"
+const REFINE_QUEUE = Dict{String, Vector{Any}}()
+const NEIGHBOUR_WARPS = [(wm, wn) for wm in 2 .^ (0:3) for wn in 2 .^ (0:3)]
+const NEIGHBOUR_OPS = ((16, 16, 16), (8, 32, 16), (32, 8, 16))
+function refine!(problem, row)
+    REFINE || return 0
+    keys = Tuple(Symbol.(names(create_configs())))
+    base = NamedTuple{keys}(Tuple(k in (:extents, :PERM_M, :PERM_N, :PERM_K) ? collect(Int, row[k]) : row[k]
+                                  for k in keys))
+    queue = get!(Vector{Any}, REFINE_QUEUE, problem.name)
+    n = length(queue)
+    for (wm, wn) in NEIGHBOUR_WARPS
+        (wm, wn) == (base.WARPS_M, base.WARPS_N) || push!(queue, merge(base, (; WARPS_M = wm, WARPS_N = wn)))
+    end
+    for (om, on, ok) in NEIGHBOUR_OPS
+        (om, on, ok) == (base.OP_M, base.OP_N, base.OP_K) ||
+            push!(queue, merge(base, (; OP_M = om, OP_N = on, OP_K = ok)))
+    end
+    return length(queue) - n
+end
+
 function Base.iterate(it::ModelOrderIterator, state = nothing)
+    # refinement first (see refine!); the model's order keeps its place
+    if state !== nothing
+        queue = get(REFINE_QUEUE, it.problem.name, nothing)
+        if queue !== nothing && !isempty(queue)
+            return popfirst!(queue), state
+        end
+    end
     if state === nothing
         candidates, _ = model_order(it.problem)
         p = ModelOrder.Problem(it.problem.name, collect(it.problem.extents))
@@ -481,10 +520,17 @@ function precheck_config(config; max_shmem)
     # createGETTContractionPlan: known edge handling. The tensors are padded as `prepare` pads
     # them: with partial edge tiles only K is (setUpGETTKernel also requires M and N to be
     # multiples of the copy tiles, which is left to the worker: in the TCCG suite they are)
-    EDGE in ("pad", "partial") || return rejected
+    EDGE in ("pad", "partial", "partialk") || return rejected
     # ContractionPlan: known operands to permute (ALGO_TGETT)
     PERMUTE in ("none", "A", "B", "AB") || return rejected
     multiples = Configs.padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE)
+    # partial K tiles only differ from partial edge tiles where K is not a multiple of BLOCK_K;
+    # setUpGETTKernel requires K to be a multiple of the copies along K (8 elements at most)
+    if EDGE == "partialk"
+        K = prod(precheck_problem(config).extents[precheck_problem(config).Kmodes])
+        K % BLOCK_K == 0 && return "duplicate"
+        K % 8 == 0 || return rejected
+    end
     # check_kernel: the sliced kernels need every fragment in one slice (block_shape.N / slices
     # a multiple of the operator's N, and so of the copy tiles of D, at most 8 wide); no split-K
     slices = kernel_slices(kernel_str)
@@ -496,7 +542,7 @@ function precheck_config(config; max_shmem)
         kernel_str in ("pipelined", "pipelined_ng") && return rejected
         p = precheck_problem(config)
         padded = precheck_padded(config, multiples)
-        k_tiles = prod(padded[p.Kmodes]) ÷ BLOCK_K
+        k_tiles = cld(prod(padded[p.Kmodes]), BLOCK_K)
         (SPLIT_K < 1 || SPLIT_K > k_tiles) && return rejected
         # each part computes cld(k_tiles, SPLIT_K) K-tiles, and the parts beyond K are empty:
         # when a smaller number of parts in the search space gives the same split, only that

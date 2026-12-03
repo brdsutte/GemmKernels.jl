@@ -274,7 +274,10 @@ kernel_factor(k) = REVISION == 1 ? 1.0 : KERNEL_FACTOR_REV2[base_kernel(k)]
 # is estimated as if one block fits per SM, and 20% slower.
 const SOFT_REGISTER_FACTOR = 1.2
 register_soft(s, gpu) = registers(s) > 255 || registers(s) * 32 * s.WM * s.WN > gpu.regs_per_sm
-partial_factor(edge) = REVISION == 1 || edge != "partial" ? 1.0 : PARTIAL_FACTOR_REV2
+partial_factor(edge) = REVISION == 1 || edge == "pad" ? 1.0 : PARTIAL_FACTOR_REV2
+# the multiples the tensors are padded to (as configs.jl's padding_multiples)
+edge_multiples(edge, BM, BN, BK) = edge == "partialk" ? (M = 1, N = 1, K = 1) :
+                                   edge == "partial" ? (M = 1, N = 1, K = BK) : (M = BM, N = BN, K = BK)
 indexing_overhead(indexing) = REVISION == 1 && indexing == "default" ? 1.10 : 1.0
 
 # ------------------------------------------------------------------------------------------
@@ -332,9 +335,15 @@ function structure_valid(s::Structure, p::Problem, gpu::GPUInfo, padded)
         # every fragment must lie in one slice; no split-K
         (s.BN % s.traits.slices != 0 || (s.BN ÷ s.traits.slices) % s.OPN != 0 || s.split_k != 1) && return false
     end
+    # partial K tiles: only where K is not a multiple of BLOCK_K (elsewhere the same as partial
+    # edge tiles), and K a multiple of the copies along K (8 elements at most)
+    if s.edge == "partialk"
+        K = prod(padded[p.Kmodes])
+        (K % s.BK == 0 || K % 8 != 0) && return false
+    end
     if s.split_k != 1
         s.kernel in ("pipelined", "pipelined_ng") && return false
-        k_tiles = prod(padded[p.Kmodes]) ÷ s.BK
+        k_tiles = cld(prod(padded[p.Kmodes]), s.BK)
         s.split_k > k_tiles && return false
     end
     s.indexing == "lean32" && any(m -> prod(padded[m]) > typemax(Int32), p.modes) && return false
@@ -425,7 +434,7 @@ function layout_efficiencies(s::Structure, p::Problem, padded, a_col, b_col, d_c
     BM, BN, BK = s.BM, s.BN, s.BK
     warps = s.WM * s.WN
     nA = min(8, BM * BK ÷ (32 * warps)); nB = min(8, BK * BN ÷ (32 * warps)); nC = min(8, BM * BN ÷ (32 * warps))
-    partial = s.edge == "partial"
+    partial = s.edge != "pad"
     Mtot = prod(padded[p.Mmodes]); Ntot = prod(padded[p.Nmodes])
     # A: (M, K); B: (K, N); D: (M, N)
     tA = adjacent(nA, BM, BK, a_col); wA = adjacent(32 * nA, BM, BK, a_col)
@@ -471,7 +480,7 @@ function score(c; gpu::GPUInfo = ada_6000, problem = Problem(c.name, collect(c.e
     permute = get_(:PERMUTE, "none")
     s = Structure(c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N, c.OP_M, c.OP_N, c.OP_K,
                   c.kernel_str, get_(:SPLIT_K, 1), get_(:INDEXING, "default"), edge)
-    padded = pad_extents(p.extents, p.modes, edge == "partial" ? (M = 1, N = 1, K = s.BK) : (M = s.BM, N = s.BN, K = s.BK))
+    padded = pad_extents(p.extents, p.modes, edge_multiples(edge, s.BM, s.BN, s.BK))
     structure_valid(s, p, gpu, padded) || return Inf
     t = layout_estimate(s, permuted_problem(p, permute), gpu, padded, c.is_A_col_major, c.is_B_col_major,
                         c.is_D_col_major, collect(c.PERM_M), collect(c.PERM_N), collect(c.PERM_K))
@@ -517,7 +526,7 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
 
         s = Structure(BM, BN, BK, WM, WN, OPM, OPN, OPK, kernel, split_k, indexing, edge, traits[kernel])
         padded = get!(padded_cache, (BM, BN, BK, edge)) do
-            pad_extents(p.extents, p.modes, edge == "partial" ? (M = 1, N = 1, K = BK) : (M = BM, N = BN, K = BK))
+            pad_extents(p.extents, p.modes, edge_multiples(edge, BM, BN, BK))
         end
         structure_valid(s, p, gpu, padded) || continue
         for pv in permutes

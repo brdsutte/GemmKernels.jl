@@ -2010,6 +2010,11 @@ function main()
 
                             # Update configuration
                             if config.status == "success"
+                                # a new best: try its neighbours next (GK_REFINE, see refine!)
+                                if ranked_time(config) < best_time && @isdefined(refine!)
+                                    n = refine!(problem, config)
+                                    n > 0 && @info "New best for $(problem.name): $n neighbours queued"
+                                end
                                 best_time = min(best_time, ranked_time(config))
                             end
                             @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
