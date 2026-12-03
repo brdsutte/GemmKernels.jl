@@ -28,7 +28,11 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                 ((9, 4, 6, 5), (4, 2, 3, 1)), ((40, 2, 2, 3), (1, 4, 2, 3)), ((130, 70, 3), (2, 1, 3)),
                 ((72, 72, 72, 72), (4, 2, 3, 1)), ((72, 72, 72, 72), (1, 3, 2, 4)),
                 ((72, 72, 72, 72), (2, 4, 1, 3)), ((1100, 3, 2), (1, 3, 2)), ((2, 1300), (2, 1)),
-                ((8, 1, 8, 1), (1, 2, 4, 3)), ((1, 4, 3, 9, 3), (2, 4, 5, 3, 1))]
+                ((8, 1, 8, 1), (1, 2, 4, 3)), ((1, 4, 3, 9, 3), (2, 4, 5, 3, 1)),
+                # dst's leading modes taken together (permute_tiled_q_kernel), tiles of 96 and
+                # 128 (permute_tile_shape): TCCG TC28's B, and partial tiles of every size
+                ((72, 72, 72, 72), (3, 1, 4, 2)), ((200, 9, 7, 30), (3, 4, 1, 2)),
+                ((100, 9, 7), (3, 2, 1)), ((70, 3, 5, 2), (4, 2, 1, 3)), ((130, 3, 50), (2, 3, 1))]
             src = CUDA.rand(Float16, size)
             dst = CuArray{Float16}(undef, ntuple(i -> size[perm[i]], length(perm)))
             Tensors.permute_tensor!(dst, src, perm)
@@ -38,6 +42,16 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             view_src = reshape(view(buffer, 1:prod(size)), size)
             Tensors.permute_tensor!(dst, view_src, perm)
             @test Array(dst) == permutedims(Array(view_src), perm)
+        end
+
+        @testcase "permute_tensor! $T $(size) $perm" for T in (Float32, Float64),
+                                                         (size, perm) in [((72, 72, 72, 72), (2, 4, 1, 3)),
+                                                                          ((130, 70, 3), (2, 1, 3)),
+                                                                          ((96, 4, 128), (3, 2, 1))]
+            src = CUDA.rand(T, size)
+            dst = CuArray{T}(undef, ntuple(i -> size[perm[i]], length(perm)))
+            Tensors.permute_tensor!(dst, src, perm)
+            @test Array(dst) == permutedims(Array(src), perm)
         end
 
         @testcase "permute_tensor! rejects wrong arguments" begin
