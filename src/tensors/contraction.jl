@@ -16,9 +16,16 @@ end
 
 permuted_size(x, perm) = ntuple(i -> size(x, perm[i]), length(perm))
 
-# a stand-in for an array that is allocated later: the right type and size, no memory
-placeholder(::Type{T}, dims) where T =
+# a stand-in for an array that is allocated later (as CuArray{T}(undef, dims)): the right type
+# and size. Planning only uses its type and size, never its memory. Where the operand itself is
+# such an array with as many elements, a reshape of it: that needs no CUDA context, which the
+# tuner's compilation workers do not have while planning (unsafe_wrap would create one).
+function placeholder(x, dims)
+    T = eltype(x)
+    x isa CuArray{T, length(dims), CUDA.DeviceMemory} && length(x) == prod(dims) &&
+        return reshape(x, Tuple(dims))
     unsafe_wrap(CuArray{T, length(dims), CUDA.DeviceMemory}, convert(CuPtr{T}, CU_NULL), Tuple(dims))
+end
 
 # the descriptor of the contraction with A and/or B in GEMM order, the permutations of their
 # modes, and stand-ins for the permuted operands
@@ -29,7 +36,7 @@ function permuted_operands(desc::ContractionDescriptor, permute::Symbol, a, b)
         extent = tdesc.extent[perm]
         stride = collect(Int, cumprod([1; extent[1:end-1]]))
         TensorDescriptor(tdesc.numModes, extent, stride, tdesc.dataType, tdesc.unaryOp),
-            Tuple(perm), placeholder(eltype(x), extent)
+            Tuple(perm), placeholder(x, extent)
     end
     descA, modeA, permA = desc.descA, desc.modeA, nothing
     descB, modeB, permB = desc.descB, desc.modeB, nothing
