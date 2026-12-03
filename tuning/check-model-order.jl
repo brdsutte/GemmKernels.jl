@@ -32,7 +32,7 @@ const SWIZZLES = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8"
 # a cheap stand-in for the tuner's pre-check, so that the `valid` path is exercised too
 valid(c) = c.BLOCK_M * c.BLOCK_N <= 128 * 128 || c.PERMUTE != "none"
 
-function run(mod, n, permute, split_k; limit = 200_000)
+function rank_with(mod, n, permute, split_k; limit = 200_000)
     name, extents = tc(n)
     gpu = mod.GPUInfo(; async = true)
     stats = @timed mod.ordered_candidates(name, extents; kernels = KERNELS, split_k_values = split_k,
@@ -49,10 +49,10 @@ cases = [(1, ["none"], [1]), (20, ["none", "A", "B", "AB"], [1]), (28, ["none", 
          (14, ["none"], [1, 2]), (13, ["none", "AB"], [1])]
 println("Threads: $(Threads.nthreads())")
 for (n, permute, split_k) in cases
-    old, t_old, b_old = run(Old.ModelOrder, n, permute, split_k)
-    new, t_new, b_new = run(ModelOrder, n, permute, split_k)
+    old, t_old, b_old = rank_with(Old.ModelOrder, n, permute, split_k)
+    new, t_new, b_new = rank_with(ModelOrder, n, permute, split_k)
     s = same(old, new)
-    global ok &= s
+    global ok = ok && s
     @printf("TC%-2d permute %-14s split-K %-10s: %s, %7d configurations; old %6.1f s, %6.1f GB allocated; new %6.1f s, %6.1f GB\n",
             n, join(permute, ','), join(split_k, ','), s ? "same order" : "ORDER DIFFERS", length(new),
             t_old, b_old / 1e9, t_new, b_new / 1e9)

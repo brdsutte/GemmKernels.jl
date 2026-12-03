@@ -258,6 +258,10 @@ struct Structure
     kernel::String; split_k::Int; indexing::String; edge::String
 end
 
+# a candidate while ranking: (estimate, index of its structure and permutation in the work
+# list, index of its layout, index of its swizzle)
+const CompactCandidate = Tuple{Float64, Int32, Int32, Int16}
+
 # validity as the tuner's pre-check decides it (tuning/wmma-contraction.jl), for the parts
 # that do not depend on the layout
 function structure_valid(s::Structure, p::Problem, gpu::GPUInfo, padded)
@@ -496,15 +500,11 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
     end
     candidates = reduce(vcat, found; init = CompactCandidate[])
 
-    candidate(x::CompactCandidate) = (w = work[x[2]]; Candidate(w[1], layouts[x[3]]..., swizzles[x[4]], w[2]))
+    candidate(x) = (w = work[x[2]]; Candidate(w[1], layouts[x[3]]..., swizzles[x[4]], w[2]))
     ordered = [(x[1], to_config(p, candidate(x)))
                for x in diversify(candidates, limit; object = x -> work[x[2]][1])]
     with_estimates ? ordered : [c for (_, c) in ordered]
 end
-
-# a candidate while ranking: (estimate, index of its structure and permutation in the work
-# list, index of its layout, index of its swizzle)
-const CompactCandidate = Tuple{Float64, Int32, Int32, Int16}
 
 # a candidate while ordering (lighter than the tuner's NamedTuple, built only for the result)
 struct Candidate
