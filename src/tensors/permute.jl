@@ -28,55 +28,56 @@ const PERMUTE_ROWS = 8          # warps per block (threads: 32 x PERMUTE_ROWS)
 const PERMUTE_ROWS_PER_WARP = 4 # rows a warp copies in the first case
 const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 
-# the offsets in src and dst of the element whose indices in the modes other than `skip1` and
-# `skip2` are given by `rest` (0-based, counted over those modes in src order, or in the order
-# `order` gives: src's modes in the order they are visited)
-@inline permute_base(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                     dstride::NTuple{N,Int32}, skip1, skip2) where N =
-    permute_base(rest, ext, sstride, dstride, skip1, skip2, ntuple(identity, Val(N)))
-@inline function permute_base(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                              dstride::NTuple{N,Int32}, skip1, skip2, order::NTuple{N,Int}) where N
-    src_off = 0I32
-    dst_off = 0I32
-    for k in 1:N
-        i = @inbounds order[k]
-        (i == skip1 || i == skip2) && continue
-        e = @inbounds ext[i]
-        idx = rest % e
-        rest = rest ÷ e
-        src_off += idx * @inbounds sstride[i]
-        dst_off += idx * @inbounds dstride[i]
-    end
-    return src_off, dst_off
-end
-
-# the same, skipping the modes `skip` marks (in src order)
-@inline function permute_base_masked(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                                     dstride::NTuple{N,Int32}, skip::NTuple{N,Bool}) where N
-    src_off = 0I32
-    dst_off = 0I32
+# the offsets in src and dst of the element whose indices in the modes `skip` does not mark are
+# given by `rest` (0-based, counted over those modes in src order). Unrolled at compile time, so
+# that the tuples are indexed by constants only: indexed by a value (a mode number), they were
+# kept in local memory, and the kernels loaded them from there in every block (3.9-5.2 million
+# local loads, 8-11% of the instructions, for TCCG TC14's and TC28's permutations on the RTX
+# 4070, 3 December 2026; cuTENSOR's permutations executed 4-14 times fewer instructions).
+@generated function permute_base_masked(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                                        dstride::NTuple{N,Int32}, skip::NTuple{N,Bool}) where N
+    body = Expr(:block, :(src_off = Int32(0)), :(dst_off = Int32(0)))
     for i in 1:N
-        @inbounds skip[i] && continue
-        e = @inbounds ext[i]
-        idx = rest % e
-        rest = rest ÷ e
-        src_off += idx * @inbounds sstride[i]
-        dst_off += idx * @inbounds dstride[i]
+        push!(body.args, quote
+            if !(@inbounds skip[$i])
+                e = @inbounds ext[$i]
+                idx = rest % e
+                rest = rest ÷ e
+                src_off += idx * @inbounds sstride[$i]
+                dst_off += idx * @inbounds dstride[$i]
+            end
+        end)
     end
-    return src_off, dst_off
+    push!(body.args, :(return src_off, dst_off))
+    return body
 end
 
-# grid: one block per TX x TQ tile (TX along src's mode 1, TQ along mode q; both multiples of
-# 32, see permute_tile_shape), numbered with the tile along src's mode 1 fastest, then
-# the tile along mode q (dst's mode 1), then the combination of the other modes, in the order
-# `order` gives (src's). So the blocks that run at the same time cover one stretch of both
-# tensors: numbered the other way round (the other modes fastest), each 32-byte sector of dst
+# the offset of index r (0-based) of the modes with extents `qext` and strides `qstride`, taken
+# together (the first fastest), unrolled at compile time (see permute_base_masked)
+@generated function permute_offset(r::Int32, qext::NTuple{K,Int32}, qstride::NTuple{K,Int32}) where K
+    body = Expr(:block, :(off = Int32(0)))
+    for k in 1:K
+        push!(body.args, quote
+            e = @inbounds qext[$k]
+            off += (r % e) * @inbounds qstride[$k]
+            r = r ÷ e
+        end)
+    end
+    push!(body.args, :(return off))
+    return body
+end
+
+# grid: one block per TX x TQ tile (TX along src's mode 1, TQ along mode q, dst's mode 1, of
+# extent `eq` and src stride `sq`; both multiples of 32), numbered with the tile along src's
+# mode 1 fastest, then the tile along mode q, then the combination of the other modes (those
+# `skip` does not mark), in src's order. So the blocks that run at the same time cover one
+# stretch of both tensors: numbered the other way round (the other modes fastest), each 32-byte sector of dst
 # was written in parts by blocks that ran far apart, and evicted from L2 in between, which
 # wrote 4.6 times the tensor to DRAM for TCCG TC28 on an RTX 2080 Ti (3 December 2026).
 # Visiting the other modes in dst's order instead made the permutations of TC14, TC20 and TC28
 # 1.2-1.8 times slower on both GPUs (3 December), so src's order it is.
 function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                              dstride::NTuple{N,Int32}, q::Int, order::NTuple{N,Int},
+                              dstride::NTuple{N,Int32}, eq::Int32, sq::Int32, skip::NTuple{N,Bool},
                               tiles1::Int32, tilesq::Int32, ::Val{TX}, ::Val{TQ}) where {N, TX, TQ}
     T = eltype(dst)
     # pad the tile's columns by 4 bytes, so that reading a row of it is free of bank conflicts
@@ -86,12 +87,10 @@ function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,
     b ÷= tiles1
     tq = (b % tilesq) * Int32(TQ)
     rest = b ÷ tilesq
-    src_base, dst_base = permute_base(rest, ext, sstride, dstride, 1, q, order)
+    src_base, dst_base = permute_base_masked(rest, ext, sstride, dstride, skip)
     tx = threadIdx().x          # 1:32
     ty = threadIdx().y          # 1:PERMUTE_ROWS
     e1 = @inbounds ext[1]
-    eq = @inbounds ext[q]
-    sq = @inbounds sstride[q]
     d1 = @inbounds dstride[1]
 
     # read: consecutive threads along src's stride-1 mode
@@ -124,7 +123,8 @@ function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,
 end
 
 # The tiled transpose with dst's leading modes, the modes before src's stride-1 mode in dst
-# (`qmodes`, in dst order, more than one), taken together as one mode Q of extent `qext`, which
+# (in dst order, more than one; their extents `qexts` and src strides `qstrides`), taken
+# together as one mode Q of extent `qext`, which
 # is contiguous in dst: a block writes whole runs of TQ elements of dst, and the blocks that
 # run at the same time write neighbouring runs. With Q only dst's stride-1 mode, as in
 # permute_tiled_kernel, TCCG TC28's A (e, a, f, b -> a, b, e, f; all extents 72) was written as
@@ -134,7 +134,8 @@ end
 # src's offsets of its TQ indices along Q (in shared memory); the other modes are as in
 # permute_tiled_kernel, in src order.
 function permute_tiled_q_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                                dstride::NTuple{N,Int32}, qmodes::NTuple{QM,Int}, qext::Int32,
+                                dstride::NTuple{N,Int32}, qexts::NTuple{QM,Int32},
+                                qstrides::NTuple{QM,Int32}, qext::Int32,
                                 skip::NTuple{N,Bool}, tiles1::Int32, tilesq::Int32,
                                 ::Val{TX}, ::Val{TQ}) where {N, QM, TX, TQ}
     T = eltype(dst)
@@ -155,16 +156,7 @@ function permute_tiled_q_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{
     lid = tx + (ty - 1I32) * 32I32
     if lid <= Int32(TQ)
         r = tq + lid - 1I32
-        off = 0I32
-        if r < qext
-            for k in 1:QM
-                m = @inbounds qmodes[k]
-                e = @inbounds ext[m]
-                off += (r % e) * @inbounds sstride[m]
-                r ÷= e
-            end
-        end
-        @inbounds qoff[lid] = off
+        @inbounds qoff[lid] = r < qext ? permute_offset(r, qexts, qstrides) : 0I32
     end
     sync_threads()
 
@@ -205,7 +197,8 @@ end
 # variants choose_permute_variant! measures (PERMUTE_VARIANT).
 function permute_tiled_pairs_kernel(srcp::Core.LLVMPtr{UInt32}, dstp::Core.LLVMPtr{UInt32}, ::Type{T},
                                     ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                                    dstride::NTuple{N,Int32}, qmodes::NTuple{QM,Int}, qext::Int32,
+                                    dstride::NTuple{N,Int32}, qexts::NTuple{QM,Int32},
+                                    qstrides::NTuple{QM,Int32}, qext::Int32,
                                     skip::NTuple{N,Bool}, tiles1::Int32, tilesq::Int32,
                                     ::Val{TX}, ::Val{TQ}) where {T, N, QM, TX, TQ}
     # padded by one element: TX + 1 is odd, so the 4-byte steps of the reads along Q below
@@ -226,16 +219,7 @@ function permute_tiled_pairs_kernel(srcp::Core.LLVMPtr{UInt32}, dstp::Core.LLVMP
     lid = tx + (ty - 1I32) * 32I32
     if lid <= Int32(TQ)
         r = tq + lid - 1I32
-        off = 0I32
-        if r < qext
-            for k in 1:QM
-                m = @inbounds qmodes[k]
-                e = @inbounds ext[m]
-                off += (r % e) * @inbounds sstride[m]
-                r ÷= e
-            end
-        end
-        @inbounds qoff[lid] = off
+        @inbounds qoff[lid] = r < qext ? permute_offset(r, qexts, qstrides) : 0I32
     end
     sync_threads()
 
@@ -291,7 +275,8 @@ function permute_rows_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,I
     r < rows || return
     # rows are consecutive in src (mode 1 first, then modes 2:N in order): row r starts at r * e1
     src_off = r * e1
-    _, dst_off = permute_base(r, ext, sstride, dstride, 1, 0)
+    skip1 = ntuple(i -> i == 1, Val(N))
+    _, dst_off = permute_base_masked(r, ext, sstride, dstride, skip1)
     i2 = r % e2                 # the row's index in mode 2, to step to the next row
     for _ in 1:PERMUTE_ROWS_PER_WARP
         i = first_i + lane
@@ -308,7 +293,7 @@ function permute_rows_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,I
         else
             # a carry into the next modes: recompute
             i2 = 0I32
-            _, dst_off = permute_base(r, ext, sstride, dstride, 1, 0)
+            _, dst_off = permute_base_masked(r, ext, sstride, dstride, skip1)
         end
     end
     return
@@ -473,21 +458,23 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
         two = variant.pairs && permute_pairs_eligible(dst, src, mext[1], qext)
         kernel = two ? :pairs : length(qmodes) == 1 ? :tiled : :q
         dry && return (kernel, qmodes, tx, tq)
+        # the modes the blocks enumerate (rest) are those `skip` does not mark; Q's extents and
+        # src strides as tuples of their own (see permute_base_masked)
+        skip = ntuple(i -> i == 1 || i in qmodes, M)
+        qexts = ntuple(k -> Int32(mext[qmodes[k]]), length(qmodes))
+        qstrides = ntuple(k -> Int32(sstride[qmodes[k]]), length(qmodes))
         if kernel == :pairs
-            skip = ntuple(i -> i == 1 || i in qmodes, M)
             @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_pairs_kernel(
                 reinterpret(CuPtr{UInt32}, pointer(src)), reinterpret(CuPtr{UInt32}, pointer(dst)), T,
-                ext32, sstride32, dstride32, qmodes, Int32(qext), skip,
+                ext32, sstride32, dstride32, qexts, qstrides, Int32(qext), skip,
                 Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
         elseif kernel == :tiled
-            # the other modes in src's order (see permute_tiled_kernel)
-            order = ntuple(identity, M)
             @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_kernel(
-                dst, src, ext32, sstride32, dstride32, q, order, Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
+                dst, src, ext32, sstride32, dstride32, Int32(mext[q]), Int32(sstride[q]), skip,
+                Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
         else
-            skip = ntuple(i -> i == 1 || i in qmodes, M)
             @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_q_kernel(
-                dst, src, ext32, sstride32, dstride32, qmodes, Int32(qext), skip,
+                dst, src, ext32, sstride32, dstride32, qexts, qstrides, Int32(qext), skip,
                 Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
         end
     end
