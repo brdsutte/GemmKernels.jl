@@ -29,8 +29,9 @@ const SET = get(ARGS, 4, "shapes")
 const SAMPLES = 10
 const DIR = @__DIR__
 
-# (label, overrides of the thesis configuration, number of split-K parts)
-v(label, split_k = 1; o...) = (; label, overrides = (; o...), split_k)
+# (label, overrides of the thesis configuration, number of split-K parts; nothing: the
+# configuration's own SPLIT_K, 1 for the thesis configurations, which have none)
+v(label, split_k = nothing; o...) = (; label, overrides = (; o...), split_k)
 const ASYNC = ("pipelined_async_3", "pipelined_async_4")
 op16 = (OP_M = 16, OP_N = 16, OP_K = 16)
 op8 = (OP_M = 8, OP_N = 32, OP_K = 16)
@@ -172,6 +173,9 @@ const WORKER_CODE = quote
         own_args = prepare_baseline(problem, data...; algo = :default)
         execute_baseline(problem, data...; own_args...)
         synchronize()
+        # the fastest variant of the permutation kernel for the operands the configurations
+        # permute, as the tuner's phase 3 and profile-best.jl do
+        choose_permutations!(problem, data)
         STATE[] = (; problem, data, reference, baseline_args, own_args)
         return
     end
@@ -276,7 +280,12 @@ function main()
                     SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
                     SET == "partialk" ? partialk_variants(tc, thesis) :
                     variants(tc))
-            (; label, overrides, split_k) = var
+            (; label, overrides) = var
+            # a variant without its own number of parts keeps the configuration's (the sets
+            # best/partialk/gap on a split-K configuration: TC14's best on the RTX 2080 Ti,
+            # split-K 8, ran with 1 part before, 3247 instead of 763 μs, 3 December 2026)
+            own_split_k = coalesce(get(thesis, :SPLIT_K, 1), 1)
+            split_k = something(var.split_k, Int(own_split_k))
             config = merge(thesis, overrides)
             desc = repr_row(merge(config, (; SPLIT_K = split_k)))
             row = (; tc, label, split_k, config = desc, ours_us = NaN, cutensor_us = round(cutensor * 1e6; digits = 1),

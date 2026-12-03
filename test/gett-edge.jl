@@ -76,7 +76,12 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         end
 
         # partial K tiles: K (72, 200) not a multiple of BLOCK_K, nothing padded, with every kind
-        # of kernel; for K = 72, A's 8-element copies run along K (A row-major)
+        # of kernel. For K = 72, A (3.1) has K contiguous and is row-major, so A's 8-element
+        # copies run along K, and B (2.3) copies along N; for K = 200, A (1.3) copies along M and
+        # B (3.2), col-major, along K. Every operand is copied contiguously, so the asynchronous
+        # kernels copy both with cp.async (with a layout against the tensor's memory order, both
+        # operands load strided and the asynchronous kernels reject the configuration: ripper,
+        # 3 December 2026)
         kernels_k = Any[kernels..., Kernel.matmul_sliced(Kernel.matmul_singlestage, 2),
                         Kernel.matmul_sliced(Kernel.matmul_pipelined, 2)]
         capability(device()) ≥ v"8.0" &&
@@ -85,12 +90,12 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         @testcase "partial K tiles, K = $K, $kernel, indexing = $indexing" for K in [72, 200],
                                                                               kernel in kernels_k,
                                                                               indexing in ["default", "lean32"]
-            problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [200, 136, K],
+            problem = WMMATensorContraction(; name = K == 72 ? "1.2-3.1-2.3" : "1.2-1.3-3.2", extents = [200, 136, K],
                                               data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
             params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
                         OP_M = 16, OP_N = 16, OP_K = 16, kernel,
-                        is_A_col_major = K == 200, is_B_col_major = false, is_D_col_major = true,
+                        is_A_col_major = K == 200, is_B_col_major = K == 200, is_D_col_major = true,
                         PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
                         INDEXING = indexing, EDGE = "partialk")
             @test run_contraction(problem, params)
@@ -110,9 +115,11 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [200, 136, 520],
                                               data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
-            for split in [2, 3, 4]
+            split_kernels = Any[Kernel.matmul_singlestage]
+            capability(device()) ≥ v"8.0" && push!(split_kernels, Kernel.matmul_pipelined_async(3))
+            for split in [2, 3, 4], kernel in split_kernels
                 params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
-                            OP_M = 16, OP_N = 16, OP_K = 16, kernel = Kernel.matmul_singlestage,
+                            OP_M = 16, OP_N = 16, OP_K = 16, kernel,
                             is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
                             PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
                             EDGE = "partialk", SPLIT_K = split)
