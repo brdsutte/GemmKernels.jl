@@ -71,10 +71,13 @@ for (n, permute, split_k) in cases
     flush(stdout)
 end
 
-# the current version on TC14 as the tuner ranks it (split-K 1-16, PERMUTE, the sliced kernels)
+# the current version on TC14 as the tuner ranks it on an RTX 4070 (split-K 1-16, PERMUTE, the
+# kernels the tuner slices by default)
 GC.gc()
 name, extents = tc(14)
-stats = @timed ordered_candidates(name, extents; kernels = vcat(KERNELS, ["singlestage_sliced_2", "singlestage_sliced_4"]),
+SLICED = [k * "_sliced_$n" for k in ("singlestage", "pipelined", "pipelined_async_2", "pipelined_async_3",
+                                     "pipelined_async_4") for n in (2, 4)]
+stats = @timed ordered_candidates(name, extents; kernels = vcat(KERNELS, SLICED),
                                   split_k_values = [1, 2, 4, 8, 16], indexing_values = ["default", "lean32"],
                                   edge_values = ["pad", "partial"], permute_values = ["none", "A", "B", "AB"],
                                   swizzles = SWIZZLES, gpu = GPUInfo(; async = true), valid)

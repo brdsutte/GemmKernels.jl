@@ -20,9 +20,9 @@ Base.:(*)(x::Integer, ::Int32Literal) = Int32(x)
 # A first version computed every block's position with 64-bit divisions in every thread, and
 # copied one element per thread in the first case: 2-9 times slower than a copy on the RTX 2080
 # Ti, 2-3 times on the RTX 4070 (3 December 2026), where 64-bit division is emulated and slow.
-# Now the indices are 32-bit, the tile's position comes from the grid's y and z, the other
-# modes' offsets are computed once per block (tiles) or per warp and row (rows), and a thread
-# copies 4-16 elements.
+# Now the indices are 32-bit, the other modes' offsets are computed once per block (tiles) or
+# per warp and row (rows), and a thread copies 4-16 elements; and the tiles' blocks run in the
+# order of memory (see permute_tiled_kernel).
 
 const PERMUTE_ROWS = 8          # warps per block (threads: 32 x PERMUTE_ROWS)
 const PERMUTE_ROWS_PER_WARP = 4 # rows a warp copies in the first case
@@ -45,16 +45,23 @@ const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
     return src_off, dst_off
 end
 
-# grid: x the combination of the other modes, y the tile along src's mode 1, z the tile along
-# mode q (dst's mode 1); TILE x TILE elements per block
+# grid: one block per TILE x TILE tile, numbered with the tile along src's mode 1 fastest, then
+# the tile along mode q (dst's mode 1), then the combination of the other modes. So the blocks
+# that run at the same time cover one stretch of both tensors: numbered the other way round
+# (the other modes fastest), each 32-byte sector of dst was written in parts by blocks that ran
+# far apart, and evicted from L2 in between, which wrote 4.6 times the tensor to DRAM for TCCG
+# TC28 on an RTX 2080 Ti (3 December 2026).
 function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
-                              dstride::NTuple{N,Int32}, q::Int, ::Val{TILE}) where {N, TILE}
+                              dstride::NTuple{N,Int32}, q::Int, tiles1::Int32, tilesq::Int32,
+                              ::Val{TILE}) where {N, TILE}
     T = eltype(dst)
     # pad the tile's columns by 4 bytes, so that reading a row of it is free of bank conflicts
     tile = CuStaticSharedArray(T, (TILE + max(1, 4 ÷ sizeof(T)), TILE))
-    rest = blockIdx().x - 1I32
-    t1 = (blockIdx().y - 1I32) * Int32(TILE)
-    tq = (blockIdx().z - 1I32) * Int32(TILE)
+    b = blockIdx().x - 1I32
+    t1 = (b % tiles1) * Int32(TILE)
+    b ÷= tiles1
+    tq = (b % tilesq) * Int32(TILE)
+    rest = b ÷ tilesq
     src_base, dst_base = permute_base(rest, ext, sstride, dstride, 1, q)
     tx = threadIdx().x          # 1:32
     ty = threadIdx().y          # 1:PERMUTE_ROWS
@@ -193,9 +200,10 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm)
         tile = used(64) >= used(32) - 0.05 ? 64 : 32
         tiles1 = cld(mext[1], tile)
         tilesq = cld(mext[q], tile)
-        (tiles1 <= 65535 && tilesq <= 65535) || return permutedims!(dst, src, perm)
-        @cuda threads = (32, PERMUTE_ROWS) blocks = (rest, tiles1, tilesq) permute_tiled_kernel(
-            dst, src, ext32, sstride32, dstride32, q, Val(tile))
+        blocks = tiles1 * tilesq * rest
+        blocks < typemax(Int32) || return permutedims!(dst, src, perm)
+        @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_kernel(
+            dst, src, ext32, sstride32, dstride32, q, Int32(tiles1), Int32(tilesq), Val(tile))
     end
     return dst
 end

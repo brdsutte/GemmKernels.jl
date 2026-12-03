@@ -86,16 +86,23 @@ const TUNE_ASYNC_DB = TUNE_ASYNC && get(ENV, "GEMMKERNELS_TUNE_ASYNC_DB", "1") !
 # SM (cuBLAS's GEMMs for TCCG TC12 and TC20 use 256 x 128 tiles on the RTX 2080 Ti, which need
 # 128 KiB of shared memory for D otherwise). The single-stage kernel's won TC12 and TC20 on
 # both GPUs in the first sweep with them (3 December 2026: 128 x 128 tiles, which did not fit
-# before on the RTX 2080 Ti); every kernel has them since. GEMMKERNELS_TUNE_SLICED=0 leaves
-# them out, GEMMKERNELS_TUNE_SLICED=singlestage only has the single-stage kernel's.
+# before on the RTX 2080 Ti). With every kernel sliced (GEMMKERNELS_TUNE_SLICED=all), the
+# winners of the next sweep (TC12, 9, 20, 1) were sliced single-stage, pipelined and async
+# kernels, never pipelined_ng or the double-buffered async ones, and the 2.5 times larger
+# search space cost the other TCs: so by default (1) only those three are sliced.
+# GEMMKERNELS_TUNE_SLICED=0 leaves them out, =singlestage only has the single-stage kernel's.
 const TUNE_SLICED = get(ENV, "GEMMKERNELS_TUNE_SLICED", "1")
-TUNE_SLICED in ("0", "1", "singlestage") ||
-    error("GEMMKERNELS_TUNE_SLICED must be 0, 1 or singlestage, not $TUNE_SLICED")
+TUNE_SLICED in ("0", "1", "all", "singlestage") ||
+    error("GEMMKERNELS_TUNE_SLICED must be 0, 1, all or singlestage, not $TUNE_SLICED")
 const BASE_KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
                                  TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
                                  TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
 const KERNEL_STRINGS = vcat(BASE_KERNEL_STRINGS,
-                            [k * "_sliced_$n" for k in (TUNE_SLICED == "1" ? BASE_KERNEL_STRINGS :
+                            [k * "_sliced_$n" for k in (TUNE_SLICED == "all" ? BASE_KERNEL_STRINGS :
+                                                        TUNE_SLICED == "1" ? filter(k -> k in ("singlestage", "pipelined") ||
+                                                                                         startswith(k, "pipelined_async_") &&
+                                                                                         !startswith(k, "pipelined_async_db_"),
+                                                                                    BASE_KERNEL_STRINGS) :
                                                         TUNE_SLICED == "singlestage" ? ["singlestage"] : String[])
                                               for n in (2, 4)])
 

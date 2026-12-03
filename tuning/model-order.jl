@@ -286,6 +286,14 @@ end
 # list, index of its layout, index of its swizzle)
 const CompactCandidate = Tuple{Float64, Int32, Int32, Int16}
 
+# the copy efficiencies of the layouts, per task (see rank_item in ordered_candidates)
+mutable struct EfficiencyCache
+    prefix::NTuple{5, Int}
+    efficiencies::Dict{Tuple{String, String, Int32}, NTuple{3, Float64}}
+end
+efficiency_cache() = get!(() -> EfficiencyCache((0, 0, 0, 0, 0), Dict{Tuple{String, String, Int32}, NTuple{3, Float64}}()),
+                          task_local_storage(), :model_order_efficiency_cache)::EfficiencyCache
+
 # GK_MODEL_THREADS=0: rank on one thread even when Julia has several
 const THREADED = get(ENV, "GK_MODEL_THREADS", "1") != "0"
 
@@ -384,6 +392,15 @@ swizzle_factor(str) = (n = parse(Int, last(split(str, '-'))); 1 + 0.005 * log2(n
 
 # the estimated time of a structure with a layout (Inf if the layout is invalid)
 function layout_estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, a_col, b_col, d_col, pM, pN, pK)
+    e = layout_efficiencies(s, p, padded, a_col, b_col, d_col, pM, pN, pK)
+    e === nothing && return Inf
+    estimate(s, p, gpu, padded, e...)
+end
+
+# the copy efficiencies of A, B and D of a structure with a layout (nothing if the layout is
+# invalid): they depend on the block shape, the number of warps and the edge handling, not on
+# the kernel, split-K, indexing or operator shape
+function layout_efficiencies(s::Structure, p::Problem, padded, a_col, b_col, d_col, pM, pN, pK)
     D, A, B = p.modes
     BM, BN, BK = s.BM, s.BN, s.BK
     warps = s.WM * s.WN
@@ -394,15 +411,15 @@ function layout_estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, a_col, 
     tA = adjacent(nA, BM, BK, a_col); wA = adjacent(32 * nA, BM, BK, a_col)
     effA, okA = a_col ? copy_efficiency(positions(A, pM), padded, p.extents, tA[1], wA[1], partial) :
                         copy_efficiency(positions(A, pK), padded, p.extents, tA[2], wA[2], partial)
-    okA || return Inf
+    okA || return nothing
     tB = adjacent(nB, BK, BN, b_col); wB = adjacent(32 * nB, BK, BN, b_col)
     effB, okB = b_col ? copy_efficiency(positions(B, pK), padded, p.extents, tB[1], wB[1], partial) :
                         copy_efficiency(positions(B, pN), padded, p.extents, tB[2], wB[2], partial)
-    okB || return Inf
+    okB || return nothing
     tD = adjacent(nC, BM, BN, d_col); wD = adjacent(32 * nC, BM, BN, d_col)
     effD, okD = d_col ? copy_efficiency(positions(D, pM), padded, p.extents, tD[1], wD[1], partial) :
                         copy_efficiency(positions(D, pN), padded, p.extents, tD[2], wD[2], partial)
-    okD || return Inf
+    okD || return nothing
     # revision 3: strided copies rated by the 32-byte sectors a warp's copy tile touches
     if REVISION >= 3
         vA, oA = a_col ? (positions(A, pM), positions(A, pK)) : (positions(A, pK), positions(A, pM))
@@ -414,10 +431,10 @@ function layout_estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, a_col, 
     end
     # partial edge tiles: M and N must be multiples of the copy tiles
     if partial
-        (Mtot % tA[1] == 0 && Ntot % tB[2] == 0 && Mtot % tD[1] == 0 && Ntot % tD[2] == 0) || return Inf
+        (Mtot % tA[1] == 0 && Ntot % tB[2] == 0 && Mtot % tD[1] == 0 && Ntot % tD[2] == 0) || return nothing
     end
 
-    estimate(s, p, gpu, padded, effA, effB, effD)
+    (effA, effB, effD)
 end
 
 """
@@ -499,10 +516,26 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
         q = problems[pv]
         extra = permute_cycles(p, pv, padded, gpu)
         out = CompactCandidate[]
-        # the layouts: estimate each, keep the best few
+        # the layouts: estimate each, keep the best few. The copy efficiencies of a layout do not
+        # depend on the kernel, split-K, indexing or operator shape: they are computed once per
+        # block shape, warps, edge handling and permutation, and kept while the work items of
+        # one block shape and warps follow each other (they are consecutive in the work list).
+        # With the sliced kernels (33 kernels on an RTX 4070), TC20's ranking took 53 s of its
+        # 5 minutes before (3 December 2026). The estimates are the same.
+        cache = efficiency_cache()
+        prefix = (s.BM, s.BN, s.BK, s.WM, s.WN)
+        if cache.prefix != prefix
+            empty!(cache.efficiencies)
+            cache.prefix = prefix
+        end
         best = Tuple{Float64, Int32}[]
         for (li, (a_col, b_col, d_col, pM, pN, pK)) in enumerate(layouts)
-            t = layout_estimate(s, q, gpu, padded, a_col, b_col, d_col, pM, pN, pK)
+            e = get!(cache.efficiencies, (s.edge, pv, Int32(li))) do
+                r = layout_efficiencies(s, q, padded, a_col, b_col, d_col, pM, pN, pK)
+                r === nothing ? (NaN, NaN, NaN) : r
+            end
+            isnan(e[1]) && continue
+            t = estimate(s, q, gpu, padded, e...)
             isfinite(t) || continue
             push!(best, (t + extra, Int32(li)))
         end
