@@ -215,7 +215,7 @@ function model_gpu()
                          regs_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
                          max_threads_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
                          max_blocks_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
-                         async = TUNE_ASYNC, max_tuple_splat = min(MAX_TUPLE_SPLAT, typemax(Int32)),
+                         async = TUNE_ASYNC, max_tuple_splat = FRAGMENT_LIMIT,
                          # DRAM bytes per SM cycle: 2 transfers per memory clock (the attribute
                          # gives 10501 MHz for the RTX 4070's 504 GB/s), at the highest SM clock
                          dram_bytes = 2 * attr(CUDA.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE) *
@@ -337,10 +337,16 @@ end
 # The cost model rates the warp arrangements of a block alike, so in a 5-minute sweep the tuner
 # tried none of the 4-warp ones of TC12's best block on the RTX 4070 (the first came at position
 # 74,881 of the model's 200,000), whereas p5's best with 4 × 1 warps instead of 2 × 8 was 7%
-# faster (p9, 3 December 2026). Invalid neighbours cost only the pre-check, repeated ones
-# nothing (the tuner skips configurations it has seen).
+# faster (p9, 3 December 2026). In p10's sweeps (8 TCs, 5 minutes each), a neighbour of the
+# previous best was the last improvement for 3 TCs on the RTX 2080 Ti and 5 on the RTX 4070.
+# Only neighbours the cost model considers valid are queued (it rejects, e.g., 256 × 64 blocks
+# with 1 × 1 warps, too many accumulator fragments per warp, which the pre-check lets through:
+# 30 of p10's 38 compilation errors on the RTX 2080 Ti were configurations the model rejects,
+# 36 of 40 on the RTX 4070), at most 1024 threads, and each once per problem; the tuner skips
+# configurations it has seen.
 const REFINE = get(ENV, "GK_REFINE", "0") == "1"
 const REFINE_QUEUE = Dict{String, Vector{Any}}()
+const REFINE_SEEN = Dict{String, Set{UInt}}()
 const NEIGHBOUR_WARPS = [(wm, wn) for wm in 2 .^ (0:3) for wn in 2 .^ (0:3)]
 const NEIGHBOUR_OPS = ((16, 16, 16), (8, 32, 16), (32, 8, 16))
 function refine!(problem, row)
@@ -349,13 +355,23 @@ function refine!(problem, row)
     base = NamedTuple{keys}(Tuple(k in (:extents, :PERM_M, :PERM_N, :PERM_K) ? collect(Int, row[k]) : row[k]
                                   for k in keys))
     queue = get!(Vector{Any}, REFINE_QUEUE, problem.name)
+    seen = get!(Set{UInt}, REFINE_SEEN, problem.name)
+    push!(seen, hash(base))
+    p = ModelOrder.Problem(problem.name, collect(problem.extents))
+    gpu = model_gpu()
     n = length(queue)
+    function add(c)
+        32 * c.WARPS_M * c.WARPS_N <= 1024 || return
+        h = hash(c)
+        h in seen && return
+        push!(seen, h)
+        isfinite(ModelOrder.score(c; gpu, problem = p)) && push!(queue, c)
+    end
     for (wm, wn) in NEIGHBOUR_WARPS
-        (wm, wn) == (base.WARPS_M, base.WARPS_N) || push!(queue, merge(base, (; WARPS_M = wm, WARPS_N = wn)))
+        add(merge(base, (; WARPS_M = wm, WARPS_N = wn)))
     end
     for (om, on, ok) in NEIGHBOUR_OPS
-        (om, on, ok) == (base.OP_M, base.OP_N, base.OP_K) ||
-            push!(queue, merge(base, (; OP_M = om, OP_N = on, OP_K = ok)))
+        add(merge(base, (; OP_M = om, OP_N = on, OP_K = ok)))
     end
     return length(queue) - n
 end
@@ -468,6 +484,14 @@ catch err
     @warn "Could not read GPUCompiler's max_tuple_splat; assuming Julia's default of 32" exception = err
     32
 end
+# The limit the pre-check and the cost model apply: at most 32 fragments per warp. Whatever
+# max_tuple_splat says (the patched GPUCompiler on the RTX 2080 Ti and RTX 4070: typemax(Int)),
+# no configuration with more has ever run: of about 860,000 rows with more in the configs.arrow
+# of the sweeps since June 2025, about 38,000 failed to compile and the rest were configuration
+# errors; in p10's sweeps (3 December 2026), all 66 such configurations, mostly neighbours that
+# refinement queued, failed to compile (InvalidIRError: a call to gpu_gc_pool_alloc). Base's
+# tuple functions switch to generic, allocating code beyond 32 elements.
+const FRAGMENT_LIMIT = min(MAX_TUPLE_SPLAT, 32)
 
 # Reject configurations that GemmKernels is certain to reject, without sending them to a
 # compilation worker, where each costs over a second (setting up types and a plan). Every rule
@@ -606,7 +630,7 @@ function precheck_config(config; max_shmem)
     end
 
     # more accumulator fragments per warp than MAX_TUPLE_SPLAT do not compile
-    (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > MAX_TUPLE_SPLAT && return "compilation_error"
+    (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > FRAGMENT_LIMIT && return "compilation_error"
 
     return nothing
 end

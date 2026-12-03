@@ -1711,7 +1711,12 @@ function main()
                     for config in config_iterator(problem)
                         try
                             # only process new configurations
-                            if !in(hash_config(config), seen_configs)
+                            h = hash_config(config)
+                            if !in(h, seen_configs)
+                                # once only: refinement (GK_REFINE) queues configurations the
+                                # model's order yields too (234 of 7,209 rows were repeats in
+                                # p10's sweep on the RTX 2080 Ti)
+                                push!(seen_configs, h)
                                 push!(all_configs, (config..., "pending", Inf, -Inf, NaN))
                                 i = size(all_configs, 1)
                                 # reject what is certain to fail here, without a worker
