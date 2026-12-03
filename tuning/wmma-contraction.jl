@@ -107,12 +107,12 @@ const KERNEL_STRINGS = vcat(BASE_KERNEL_STRINGS,
                                               for n in (2, 4)])
 
 # The slices of a kernel string (1 if not sliced), and the kernel it slices
-kernel_slices(str) = occursin("_sliced_", str) ? parse(Int, last(split(str, '_'))) : 1
-kernel_base(str) = occursin("_sliced_", str) ? str[1:prevind(str, first(findlast("_sliced_", str)))] : str
+kernel_slices(str) = ModelOrder.slices(str)
+kernel_base(str) = ModelOrder.base_kernel(str)
 
 # The number of stages of an async kernel string (pipelined_async_<n> or
 # pipelined_async_db_<n>, possibly sliced), and whether it double-buffers the fragments
-async_stages(str) = parse(Int, last(split(kernel_base(str), '_')))
+async_stages(str) = ModelOrder.last_number(kernel_base(str), '_')
 async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 
 # Split-K (several thread blocks per output tile, each computing part of K) only helps when
@@ -406,6 +406,13 @@ function precheck_problem(config)
     key = (config.name, config.extents isa Vector{Int} ? config.extents : collect(Int, config.extents))
     get!(() -> ModelOrder.Problem(config.name, key[2]), cache, key)
 end
+function precheck_permuted(config, permute)
+    permute == "none" && return precheck_problem(config)
+    cache = get!(() -> Dict{Tuple{String, Vector{Int}, String}, ModelOrder.Problem}(), task_local_storage(),
+                 :precheck_permuted)::Dict{Tuple{String, Vector{Int}, String}, ModelOrder.Problem}
+    p = precheck_problem(config)
+    get!(() -> ModelOrder.permuted_problem(p, permute), cache, (p.name, p.extents, permute))
+end
 function precheck_padded(config, multiples)
     cache = get!(() -> Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}(), task_local_storage(),
                  :precheck_padded)::Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}
@@ -493,7 +500,7 @@ function precheck_config(config; max_shmem)
     # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
     if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
         # with a pre-permuted operand (PERMUTE), the kernel copies it in GEMM order
-        p = ModelOrder.permuted_problem(precheck_problem(config), PERMUTE)
+        p = precheck_permuted(config, PERMUTE)
         _, A, B = p.modes
         nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
         dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :

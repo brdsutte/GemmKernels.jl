@@ -235,11 +235,15 @@ adjacent(num, d1, d2, col_major) = col_major ? (min(num, d1), num ÷ min(num, d1
 # <kernel>_sliced_<n> (Kernel.matmul_singlestage_sliced, Kernel.matmul_sliced): the kernel with C
 # and D passed through shared memory in n slices: its main loop is the base kernel's, its C and
 # D tiles in shared memory are n times smaller
+# (Without allocating: the model asks these for every structure and layout it ranks, and
+# splitting the strings took a quarter of the ranking's time, 3 December 2026.)
 is_sliced(k) = occursin("_sliced_", k)
-slices(k) = is_sliced(k) ? parse(Int, last(split(k, '_'))) : 1
-base_kernel(k) = is_sliced(k) ? k[1:prevind(k, first(findlast("_sliced_", k)))] : k
+# the number after a string's last `sep`
+last_number(str, sep) = parse(Int, SubString(str, nextind(str, findlast(sep, str))))
+slices(k) = is_sliced(k) ? last_number(k, '_') : 1
+base_kernel(k) = is_sliced(k) ? SubString(k, 1, prevind(k, first(findlast("_sliced_", k)))) : k
 kernel_stages(k) = (b = base_kernel(k); b == "pipelined_ng" ? 2 :
-                    startswith(b, "pipelined_async_") ? parse(Int, last(split(b, '_'))) : 1)
+                    startswith(b, "pipelined_async_") ? last_number(b, '_') : 1)
 is_async(k) = startswith(k, "pipelined_async_")
 double_buffered(k) = (b = base_kernel(k); b in ("pipelined", "pipelined_ng") || startswith(b, "pipelined_async_db_"))
 overlaps(k) = base_kernel(k) != "singlestage"
@@ -276,11 +280,27 @@ indexing_overhead(indexing) = REVISION == 1 && indexing == "default" ? 1.10 : 1.
 # ------------------------------------------------------------------------------------------
 # The structural part of a configuration, and its estimate apart from the layout
 
+# What the model needs of a kernel string, worked out once per structure rather than from the
+# string for every layout it estimates (the string functions above took a quarter of the
+# ranking's time, 3 December 2026)
+struct KernelTraits
+    base::String; slices::Int; stages::Int
+    async::Bool; double_buffered::Bool; overlaps::Bool; staging::Bool
+    needed_warps::Int; prefetch_depth::Int; barriers::Int; factor::Float64
+end
+KernelTraits(k::AbstractString) =
+    KernelTraits(String(base_kernel(k)), slices(k), kernel_stages(k), is_async(k), double_buffered(k), overlaps(k),
+                 base_kernel(k) in ("pipelined", "pipelined_ng"), needed_warps(k), prefetch_depth(k), barriers(k),
+                 kernel_factor(k))
+
 struct Structure
     BM::Int; BN::Int; BK::Int; WM::Int; WN::Int
     OPM::Int; OPN::Int; OPK::Int
     kernel::String; split_k::Int; indexing::String; edge::String
+    traits::KernelTraits
 end
+Structure(BM, BN, BK, WM, WN, OPM, OPN, OPK, kernel, split_k, indexing, edge) =
+    Structure(BM, BN, BK, WM, WN, OPM, OPN, OPK, kernel, split_k, indexing, edge, KernelTraits(kernel))
 
 # a candidate while ranking: (estimate, index of its structure and permutation in the work
 # list, index of its layout, index of its swizzle)
@@ -306,11 +326,11 @@ function structure_valid(s::Structure, p::Problem, gpu::GPUInfo, padded)
     (s.BM * s.BK < 32 * warps || s.BK * s.BN < 32 * warps || s.BM * s.BN < 32 * warps) && return false
     wm, wn = s.BM ÷ s.WM, s.BN ÷ s.WN
     (wm == 0 || wn == 0 || wm % s.OPM != 0 || wn % s.OPN != 0) && return false
-    (base_kernel(s.kernel) == "pipelined" && s.BK < 2 * s.OPK) && return false
-    (is_async(s.kernel) && !gpu.async) && return false
+    (s.traits.base == "pipelined" && s.BK < 2 * s.OPK) && return false
+    (s.traits.async && !gpu.async) && return false
     if is_sliced(s.kernel)
         # every fragment must lie in one slice; no split-K
-        (s.BN % slices(s.kernel) != 0 || (s.BN ÷ slices(s.kernel)) % s.OPN != 0 || s.split_k != 1) && return false
+        (s.BN % s.traits.slices != 0 || (s.BN ÷ s.traits.slices) % s.OPN != 0 || s.split_k != 1) && return false
     end
     if s.split_k != 1
         s.kernel in ("pipelined", "pipelined_ng") && return false
@@ -329,8 +349,8 @@ end
 
 # the pre-check's lower bound of the kernel's shared memory, with the padding of the shared
 # layouts (8 elements per column)
-shared_bytes(s::Structure) = max(4 * s.BM * s.BN ÷ slices(s.kernel),
-                                 kernel_stages(s.kernel) * 2 * ((s.BM + 8) * s.BK + s.BK * (s.BN + 8)))
+shared_bytes(s::Structure) = max(4 * s.BM * s.BN ÷ s.traits.slices,
+                                 s.traits.stages * 2 * ((s.BM + 8) * s.BK + s.BK * (s.BN + 8)))
 
 # registers per thread: accumulators, fragments of A and B (twice when double-buffered), the
 # pipelined kernels' staging registers for the next K-tile, and a base for addresses etc.
@@ -339,8 +359,8 @@ function registers(s::Structure)
     wm, wn = s.BM ÷ s.WM, s.BN ÷ s.WN
     acc = wm * wn ÷ 32
     frags = (wm * s.OPK + wn * s.OPK) ÷ 64
-    double_buffered(s.kernel) && (frags *= 2)
-    staging = base_kernel(s.kernel) in ("pipelined", "pipelined_ng") ? (s.BM * s.BK + s.BK * s.BN) ÷ (2 * 32 * warps) : 0
+    s.traits.double_buffered && (frags *= 2)
+    staging = s.traits.staging ? (s.BM * s.BK + s.BK * s.BN) ÷ (2 * 32 * warps) : 0
     r = acc + frags + staging + 40
     8 * cld(r, 8)
 end
@@ -375,20 +395,20 @@ function estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, effA, effB, ef
     # cannot hide), and of the latency of global memory, as far as loading ahead and other
     # resident blocks hide it; plus the barriers
     work = s.BK * max(core, globl)
-    overlaps(s.kernel) || (work += s.BK * min(core, globl) / r_eff)
-    tile = max(work, GLOBAL_LATENCY / (prefetch_depth(s.kernel) * r_eff)) + barriers(s.kernel) * BARRIER_CYCLES
+    s.traits.overlaps || (work += s.BK * min(core, globl) / r_eff)
+    tile = max(work, GLOBAL_LATENCY / (s.traits.prefetch_depth * r_eff)) + s.traits.barriers * BARRIER_CYCLES
     block = (k_part ÷ s.BK) * tile
     block += s.BK * globl + GLOBAL_LATENCY                          # prologue: the first K-tile
     block += 2 * s.BM * s.BN / effD / gpu.global_bytes              # epilogue: storing D
     s.split_k > 1 && (block += 8 * s.BM * s.BN / gpu.global_bytes)  # partial tiles' round trip
 
-    hiding = min(1.0, r_eff * warps / needed_warps(s.kernel))
-    overhead = indexing_overhead(s.indexing) * kernel_factor(s.kernel) * partial_factor(s.edge)
+    hiding = min(1.0, r_eff * warps / s.traits.needed_warps)
+    overhead = indexing_overhead(s.indexing) * s.traits.factor * partial_factor(s.edge)
     REVISION >= 3 && register_soft(s, gpu) && (overhead *= SOFT_REGISTER_FACTOR)
     per_sm * block / hiding * overhead
 end
 
-swizzle_factor(str) = (n = parse(Int, last(split(str, '-'))); 1 + 0.005 * log2(n))
+swizzle_factor(str) = 1 + 0.005 * log2(last_number(str, '-'))
 
 # the estimated time of a structure with a layout (Inf if the layout is invalid)
 function layout_estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, a_col, b_col, d_col, pM, pN, pK)
@@ -490,11 +510,12 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
     # tune.sh starts the tuner with up to 8), as this is most of the time the ranking takes
     padded_cache = Dict{Tuple{Int, Int, Int, String}, Vector{Int}}()
     work = Tuple{Structure, String, Vector{Int}}[]
+    traits = Dict(k => KernelTraits(k) for k in kernels)
     for BM in 2 .^ (3:9), BN in 2 .^ (3:9), BK in 2 .^ (3:7), WM in 2 .^ (0:3), WN in 2 .^ (0:3),
         (OPM, OPN, OPK) in ((16, 16, 16), (8, 32, 16), (32, 8, 16)),
         kernel in kernels, split_k in split_k_values, indexing in indexing_values, edge in edge_values
 
-        s = Structure(BM, BN, BK, WM, WN, OPM, OPN, OPK, kernel, split_k, indexing, edge)
+        s = Structure(BM, BN, BK, WM, WN, OPM, OPN, OPK, kernel, split_k, indexing, edge, traits[kernel])
         padded = get!(padded_cache, (BM, BN, BK, edge)) do
             pad_extents(p.extents, p.modes, edge == "partial" ? (M = 1, N = 1, K = BK) : (M = BM, N = BN, K = BK))
         end
@@ -511,6 +532,7 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
     # A candidate is kept compactly while ranking, as (estimate, work item, layout, swizzle): a
     # Candidate object per candidate took tens of GB and most of an hour for TCCG TC14 with
     # the PERMUTE dimension (tens of millions of candidates). The order is the same.
+    swizzle_factors = swizzle_factor.(swizzles)
     function rank_item(i)
         s, pv, padded = work[i]
         q = problems[pv]
@@ -550,8 +572,8 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
                     valid(to_config(p, Candidate(s, layouts[li]..., swizzles[1], pv))) ||
                     continue
                 kept += 1
-                for (si, sw) in enumerate(swizzles)
-                    push!(out, (t * swizzle_factor(sw), Int32(i), li, Int16(si)))
+                for si in eachindex(swizzles)
+                    push!(out, (t * swizzle_factors[si], Int32(i), li, Int16(si)))
                 end
             end
         end
@@ -640,26 +662,50 @@ kernel_group_of(s::Structure) = (group_of(s)..., s.kernel)
 # candidate's second element)
 function diversify(candidates, limit; object = c -> c[2])
     sort!(candidates; by = first)
+    isempty(candidates) && return similar(candidates, 0)
     leaf = GROUPING == "tile" ? group_of : kernel_group_of
-    groups = Dict{Any, Vector{Int}}()
+    # The dictionaries have concretely typed keys, and each group's candidates are a range of
+    # one array (`members`): with Dict{Any} and a vector per group, grown one push at a time,
+    # this part, which runs on one thread, took most of TC14's ranking (3 December 2026).
+    # `groups` gets its keys in the same order as before, so it iterates in the same order, and
+    # the order of the result is the same.
+    o = object(first(candidates))
+    groups = Dict{typeof(leaf(o)), Int}()
+    group = Vector{Int32}(undef, length(candidates))
+    sizes = Int[]
     for (i, c) in enumerate(candidates)
-        push!(get!(groups, leaf(object(c)), Int[]), i)
+        g = get!(groups, leaf(object(c))) do
+            push!(sizes, 0)
+            length(sizes)
+        end
+        group[i] = g
+        sizes[g] += 1
     end
+    first_member = cumsum([1; sizes])
+    members = Vector{Int}(undef, length(candidates))
+    filled = copy(first_member)
+    for i in eachindex(candidates)
+        members[filled[group[i]]] = i
+        filled[group[i]] += 1
+    end
+    group_members(g) = view(members, first_member[g]:first_member[g + 1] - 1)
     # how many candidates have been taken, per group at each level
-    taken = Dict{Any, Int}()
-    count(key) = get(taken, key, 0)
+    taken_block = Dict{typeof(block_of(o)), Int}()
+    taken_group = Dict{typeof(group_of(o)), Int}()
+    taken_kernel = Dict{typeof(kernel_group_of(o)), Int}()
     function penalty(c)
-        GROUPING == "tile" && return count(group_of(c))
-        count(block_of(c)) + count(group_of(c)) + count(kernel_group_of(c))
+        GROUPING == "tile" && return get(taken_group, group_of(c), 0)
+        get(taken_block, block_of(c), 0) + get(taken_group, group_of(c), 0) +
+            get(taken_kernel, kernel_group_of(c), 0)
     end
     # a heap of (penalised estimate, group, position within the group, penalty used): the
     # penalties only grow, so a popped entry whose penalty is stale is pushed back updated
-    heap = [(candidates[idx[1]][1], g, 1, 0) for (g, idx) in groups]
+    heap = [(candidates[members[first_member[g]]][1], g, 1, 0) for g in values(groups)]
     heapify!(heap)
     out = similar(candidates, 0)
     while !isempty(heap) && length(out) < limit
         (_, g, k, used) = heappop!(heap)
-        idx = groups[g]
+        idx = group_members(g)
         t = candidates[idx[k]][1]
         c = object(candidates[idx[k]])
         pen = penalty(c)
@@ -668,8 +714,9 @@ function diversify(candidates, limit; object = c -> c[2])
             continue
         end
         push!(out, candidates[idx[k]])
-        for key in (block_of(c), group_of(c), kernel_group_of(c))
-            taken[key] = count(key) + 1
+        for (taken, key) in ((taken_block, block_of(c)), (taken_group, group_of(c)),
+                             (taken_kernel, kernel_group_of(c)))
+            taken[key] = get(taken, key, 0) + 1
         end
         if k < length(idx)
             t2 = candidates[idx[k+1]][1]
