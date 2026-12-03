@@ -456,44 +456,55 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
         end
     end
 
-    found = Vector{Vector{Tuple{Float64, Candidate}}}(undef, length(work))
+    # the layouts, numbered in the order the loop below visits them
+    layouts = [(a_col, b_col, d_col, pM, pN, pK)
+               for a_col in (false, true) for b_col in (false, true) for d_col in (false, true)
+               for pM in perms_M for pN in perms_N for pK in perms_K]
+    # A candidate is kept compactly while ranking, as (estimate, work item, layout, swizzle): a
+    # Candidate object per candidate took tens of GB and most of an hour for TCCG TC14 with
+    # the PERMUTE dimension (tens of millions of candidates). The order is the same.
+    found = Vector{Vector{CompactCandidate}}(undef, length(work))
     Threads.@threads :dynamic for i in eachindex(work)
         s, pv, padded = work[i]
         q = problems[pv]
         extra = permute_cycles(p, pv, padded, gpu)
-        out = Tuple{Float64, Candidate}[]
+        out = CompactCandidate[]
         # the layouts: estimate each, keep the best few
-        best = Tuple{Float64, Tuple}[]
-        for a_col in (false, true), b_col in (false, true), d_col in (false, true),
-            pM in perms_M, pN in perms_N, pK in perms_K
-
+        best = Tuple{Float64, Int32}[]
+        for (li, (a_col, b_col, d_col, pM, pN, pK)) in enumerate(layouts)
             t = layout_estimate(s, q, gpu, padded, a_col, b_col, d_col, pM, pN, pK)
             isfinite(t) || continue
-            push!(best, (t + extra, (a_col, b_col, d_col, pM, pN, pK)))
+            push!(best, (t + extra, Int32(li)))
         end
         if !isempty(best)
             sort!(best; by = first)
             # the best few layouts that pass the extra check (the tuner's pre-check, which does
             # not depend on the swizzle, so one swizzle per layout tells)
             kept = 0
-            for (t, (a_col, b_col, d_col, pM, pN, pK)) in best
+            for (t, li) in best
                 kept == layouts_per_structure && break
                 valid === nothing ||
-                    valid(to_config(p, Candidate(s, a_col, b_col, d_col, pM, pN, pK, swizzles[1], pv))) ||
+                    valid(to_config(p, Candidate(s, layouts[li]..., swizzles[1], pv))) ||
                     continue
                 kept += 1
-                for sw in swizzles
-                    push!(out, (t * swizzle_factor(sw), Candidate(s, a_col, b_col, d_col, pM, pN, pK, sw, pv)))
+                for (si, sw) in enumerate(swizzles)
+                    push!(out, (t * swizzle_factor(sw), Int32(i), li, Int16(si)))
                 end
             end
         end
         found[i] = out
     end
-    candidates = reduce(vcat, found; init = Tuple{Float64, Candidate}[])
+    candidates = reduce(vcat, found; init = CompactCandidate[])
 
-    ordered = [(t, to_config(p, c)) for (t, c) in diversify(candidates, limit)]
+    candidate(x::CompactCandidate) = (w = work[x[2]]; Candidate(w[1], layouts[x[3]]..., swizzles[x[4]], w[2]))
+    ordered = [(x[1], to_config(p, candidate(x)))
+               for x in diversify(candidates, limit; object = x -> work[x[2]][1])]
     with_estimates ? ordered : [c for (_, c) in ordered]
 end
+
+# a candidate while ranking: (estimate, index of its structure and permutation in the work
+# list, index of its layout, index of its swizzle)
+const CompactCandidate = Tuple{Float64, Int32, Int32, Int16}
 
 # a candidate while ordering (lighter than the tuner's NamedTuple, built only for the result)
 struct Candidate
@@ -546,13 +557,18 @@ kernel_group_of(c) = (group_of(c)..., c.kernel_str)
 block_of(c::Candidate) = (c.s.BM, c.s.BN, c.s.BK)
 group_of(c::Candidate) = (c.s.BM, c.s.BN, c.s.BK, c.s.WM, c.s.WN, c.s.OPM, c.s.OPN, c.s.OPK)
 kernel_group_of(c::Candidate) = (group_of(c)..., c.s.kernel)
+block_of(s::Structure) = (s.BM, s.BN, s.BK)
+group_of(s::Structure) = (s.BM, s.BN, s.BK, s.WM, s.WN, s.OPM, s.OPN, s.OPK)
+kernel_group_of(s::Structure) = (group_of(s)..., s.kernel)
 
-function diversify(candidates, limit)
+# `object(candidate)`: what block_of, group_of and kernel_group_of take (by default the
+# candidate's second element)
+function diversify(candidates, limit; object = c -> c[2])
     sort!(candidates; by = first)
     leaf = GROUPING == "tile" ? group_of : kernel_group_of
     groups = Dict{Any, Vector{Int}}()
-    for (i, (_, c)) in enumerate(candidates)
-        push!(get!(groups, leaf(c), Int[]), i)
+    for (i, c) in enumerate(candidates)
+        push!(get!(groups, leaf(object(c)), Int[]), i)
     end
     # how many candidates have been taken, per group at each level
     taken = Dict{Any, Int}()
@@ -569,7 +585,8 @@ function diversify(candidates, limit)
     while !isempty(heap) && length(out) < limit
         (_, g, k, used) = heappop!(heap)
         idx = groups[g]
-        t, c = candidates[idx[k]]
+        t = candidates[idx[k]][1]
+        c = object(candidates[idx[k]])
         pen = penalty(c)
         if pen != used
             heappush!(heap, (t * penalty_factor(pen), g, k, pen))
@@ -580,8 +597,8 @@ function diversify(candidates, limit)
             taken[key] = count(key) + 1
         end
         if k < length(idx)
-            t2, c2 = candidates[idx[k+1]]
-            pen2 = penalty(c2)
+            t2 = candidates[idx[k+1]][1]
+            pen2 = penalty(object(candidates[idx[k+1]]))
             heappush!(heap, (t2 * penalty_factor(pen2), g, k + 1, pen2))
         end
     end
