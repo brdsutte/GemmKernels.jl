@@ -41,6 +41,17 @@ is_identity_transform(_) = false
 # Throws a ConfigError if `kernel` cannot be used with this configuration.
 check_kernel(@nospecialize(conf::Config), kernel, cap, transforms) = nothing
 
+function check_kernel(@nospecialize(conf::Config), kernel::Kernel.MatmulSinglestageSliced, cap, transforms)
+    slices = Kernel.slice_count(kernel)
+    conf.block_shape.N % slices == 0 ||
+        throw(ConfigError("block_shape.N ($(conf.block_shape.N)) must be a multiple of the number of slices ($slices)"))
+    W = conf.block_shape.N ÷ slices
+    # every fragment and every copy of C and D must lie in one slice
+    (W % conf.compute_op_shape.N == 0 && W % conf.mem_cd_thread.N == 0) ||
+        throw(ConfigError("A slice of $W columns must be a multiple of the operator's N ($(conf.compute_op_shape.N)) and of the copies of C and D ($(conf.mem_cd_thread))"))
+    return
+end
+
 function check_kernel(@nospecialize(conf::Config), ::Kernel.MatmulPipelinedAsync, cap, transforms)
     cap ≥ v"8.0" ||
         throw(ConfigError("Asynchronous copies need compute capability 8.0 or higher, but the device has $cap"))
@@ -70,6 +81,10 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
                      split_k::Integer = 1)
     threads = conf.warps_per_block * 32
     blocks = CTASwizzle.number_of_blocks(conf.cta_swizzle, conf.block_shape, conf.matmul_shape)
+
+    # The sliced kernel copies D itself (in slices), so only with the default epilogue
+    kernel isa Kernel.MatmulSinglestageSliced && !(epilogue isa Epilogue.Default) &&
+        throw(ConfigError("matmul_singlestage_sliced only supports the default epilogue, not $(typeof(epilogue))"))
 
     # Split-K: split_k thread blocks per output tile (blockIdx().z), each computing part of
     # the K dimension, reduced by the split-K epilogue (see Epilogue.SplitK).

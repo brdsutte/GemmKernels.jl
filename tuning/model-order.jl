@@ -212,12 +212,18 @@ kernel_stages(k) = k == "pipelined_ng" ? 2 :
                    startswith(k, "pipelined_async_") ? parse(Int, last(split(k, '_'))) : 1
 is_async(k) = startswith(k, "pipelined_async_")
 double_buffered(k) = k in ("pipelined", "pipelined_ng") || startswith(k, "pipelined_async_db_")
-overlaps(k) = k != "singlestage"
-needed_warps(k) = k == "singlestage" ? 16 : startswith(k, "pipelined_async_db_") ? 4 : 8
+# singlestage_sliced_<n>: the single-stage kernel with C and D passed through shared memory in
+# n slices (Kernel.matmul_singlestage_sliced): its main loop is singlestage's, its C and D tiles
+# in shared memory are n times smaller
+is_sliced(k) = startswith(k, "singlestage_sliced_")
+slices(k) = is_sliced(k) ? parse(Int, last(split(k, '_'))) : 1
+base_kernel(k) = is_sliced(k) ? "singlestage" : k
+overlaps(k) = base_kernel(k) != "singlestage"
+needed_warps(k) = base_kernel(k) == "singlestage" ? 16 : startswith(k, "pipelined_async_db_") ? 4 : 8
 # how many K-tiles ahead a kernel loads (to hide the latency of global memory), and its
 # barriers per K-tile
-prefetch_depth(k) = k == "singlestage" ? 1 : is_async(k) ? kernel_stages(k) - 1 : 2
-barriers(k) = k == "singlestage" ? 2 : k == "pipelined" ? 3 : k == "pipelined_ng" ? 2 : 1
+prefetch_depth(k) = base_kernel(k) == "singlestage" ? 1 : is_async(k) ? kernel_stages(k) - 1 : 2
+barriers(k) = base_kernel(k) == "singlestage" ? 2 : k == "pipelined" ? 3 : k == "pipelined_ng" ? 2 : 1
 const GLOBAL_LATENCY = 600.0    # cycles, an L2 hit
 const BARRIER_CYCLES = 40.0
 
@@ -233,7 +239,7 @@ const KERNEL_FACTOR_REV2 = Dict("singlestage" => 1.0, "pipelined" => 1.938, "pip
                                 "pipelined_async_2" => 1.788, "pipelined_async_3" => 1.788, "pipelined_async_4" => 1.788,
                                 "pipelined_async_db_2" => 2.370, "pipelined_async_db_3" => 2.370, "pipelined_async_db_4" => 2.370)
 const PARTIAL_FACTOR_REV2 = 0.868
-kernel_factor(k) = REVISION == 1 ? 1.0 : KERNEL_FACTOR_REV2[k]
+kernel_factor(k) = REVISION == 1 ? 1.0 : KERNEL_FACTOR_REV2[base_kernel(k)]
 
 # Revision 3: the estimate of registers per thread no longer rejects a structure (it rejected
 # TCCG TC28's two fastest structures, with 4 x 8 warps, which run fine); a structure over it
@@ -263,6 +269,10 @@ function structure_valid(s::Structure, p::Problem, gpu::GPUInfo, padded)
     (wm == 0 || wn == 0 || wm % s.OPM != 0 || wn % s.OPN != 0) && return false
     (s.kernel == "pipelined" && s.BK < 2 * s.OPK) && return false
     (is_async(s.kernel) && !gpu.async) && return false
+    if is_sliced(s.kernel)
+        # every fragment must lie in one slice; no split-K
+        (s.BN % slices(s.kernel) != 0 || (s.BN ÷ slices(s.kernel)) % s.OPN != 0 || s.split_k != 1) && return false
+    end
     if s.split_k != 1
         s.kernel in ("pipelined", "pipelined_ng") && return false
         k_tiles = prod(padded[p.Kmodes]) ÷ s.BK
@@ -280,7 +290,7 @@ end
 
 # the pre-check's lower bound of the kernel's shared memory, with the padding of the shared
 # layouts (8 elements per column)
-shared_bytes(s::Structure) = max(4 * s.BM * s.BN,
+shared_bytes(s::Structure) = max(4 * s.BM * s.BN ÷ slices(s.kernel),
                                  kernel_stages(s.kernel) * 2 * ((s.BM + 8) * s.BK + s.BK * (s.BN + 8)))
 
 # registers per thread: accumulators, fragments of A and B (twice when double-buffered), the

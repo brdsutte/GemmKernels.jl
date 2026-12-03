@@ -81,7 +81,13 @@ end
 const TUNE_ASYNC = get(ENV, "GEMMKERNELS_TUNE_ASYNC", "1") != "0" &&
                    CUDA.functional() && CUDA.capability(device()) >= v"8.0"
 const TUNE_ASYNC_DB = TUNE_ASYNC && get(ENV, "GEMMKERNELS_TUNE_ASYNC_DB", "1") != "0"
+# singlestage_sliced_<n> (Kernel.matmul_singlestage_sliced): singlestage with C and D passed
+# through shared memory in n slices, which allows larger tiles and more blocks per SM (cuBLAS's
+# GEMMs for TCCG TC12 and TC20 use 256 x 128 tiles on the RTX 2080 Ti, which need 128 KiB of
+# shared memory for D otherwise). GEMMKERNELS_TUNE_SLICED=0 leaves them out.
+const TUNE_SLICED = get(ENV, "GEMMKERNELS_TUNE_SLICED", "1") != "0"
 const KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
+                            TUNE_SLICED ? ["singlestage_sliced_2", "singlestage_sliced_4"] : String[],
                             TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
                             TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
 
@@ -366,6 +372,12 @@ function precheck_config(config; max_shmem)
     # ContractionPlan: known operands to permute (ALGO_TGETT)
     PERMUTE in ("none", "A", "B", "AB") || return rejected
     multiples = Configs.padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE)
+    # check_kernel: the sliced kernel needs every fragment in one slice (block_shape.N / slices
+    # a multiple of the operator's N, and so of the copy tiles of D, at most 8 wide); no split-K
+    if startswith(kernel_str, "singlestage_sliced_")
+        slices = parse(Int, last(split(kernel_str, '_')))
+        (BLOCK_N % slices != 0 || (BLOCK_N ÷ slices) % OP_N != 0 || SPLIT_K != 1) && return rejected
+    end
     # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
     if SPLIT_K != 1
         kernel_str in ("pipelined", "pipelined_ng") && return rejected
@@ -400,7 +412,8 @@ function precheck_config(config; max_shmem)
         pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
         pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
     end
-    shmem = max(4 * BLOCK_M * BLOCK_N,
+    slices = startswith(kernel_str, "singlestage_sliced_") ? parse(Int, last(split(kernel_str, '_'))) : 1
+    shmem = max(4 * BLOCK_M * BLOCK_N ÷ slices,
                 stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
     shmem > max_shmem && return rejected
 
@@ -497,6 +510,8 @@ end
 function kernel_string_to_function(str)
     if str == "singlestage"
         return Kernel.matmul_singlestage
+    elseif startswith(str, "singlestage_sliced_")
+        return Kernel.matmul_singlestage_sliced(parse(Int, last(split(str, '_'))))
     elseif str == "pipelined"
         return Kernel.matmul_pipelined
     elseif str == "pipelined_ng"
