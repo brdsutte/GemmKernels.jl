@@ -226,6 +226,9 @@ function model_order(problem)
             permute_values = permute_values(problem), swizzles = SWIZZLES,
             gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
         @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
+        # the tuner adds configurations to its table by position
+        isempty(candidates) || keys(first(candidates)) == Tuple(Symbol.(names(create_configs()))) ||
+            error("the cost model's configurations have fields $(keys(first(candidates))), not the tuner's columns $(names(create_configs()))")
         (candidates, t)
     end
 end

@@ -47,7 +47,10 @@ function rank_with(mod, n, permute, split_k; limit = 200_000)
     stats.value, stats.time, stats.bytes
 end
 
-same(a, b) = length(a) == length(b) && all(x[1] == y[1] && x[2] == y[2] for (x, y) in zip(a, b))
+# the same configurations with the same estimates in the same order (field by field: the earlier
+# version may order the fields differently)
+same_config(x, y) = sort(collect(keys(x))) == sort(collect(keys(y))) && all(x[k] == y[k] for k in keys(x))
+same(a, b) = length(a) == length(b) && all(x[1] == y[1] && same_config(x[2], y[2]) for (x, y) in zip(a, b))
 
 ok = true
 cases = [(1, ["none"], [1]), (20, ["none", "A", "B", "AB"], [1]), (28, ["none", "A", "B", "AB"], [1]),
@@ -62,7 +65,7 @@ for (n, permute, split_k) in cases
             n, join(permute, ','), join(split_k, ','), s ? "same order" : "ORDER DIFFERS", length(new),
             t_old, b_old / 1e9, t_new, b_new / 1e9)
     if !s
-        i = findfirst(i -> old[i] != new[i], 1:min(length(old), length(new)))
+        i = findfirst(i -> !same(old[i:i], new[i:i]), 1:min(length(old), length(new)))
         println("   first difference at $i: old $(get(old, something(i, 1), nothing))\n   new $(get(new, something(i, 1), nothing))")
     end
     flush(stdout)

@@ -534,13 +534,15 @@ struct Candidate
     permute::String
 end
 
+# in the order of the tuner's columns (create_configs in tuning/wmma-contraction.jl): the tuner
+# adds a configuration to its table by position
 to_config(p::Problem, c::Candidate) =
     (; name = p.name, extents = copy(p.extents),
        BLOCK_M = c.s.BM, BLOCK_N = c.s.BN, BLOCK_K = c.s.BK, WARPS_M = c.s.WM, WARPS_N = c.s.WN,
        OP_M = c.s.OPM, OP_N = c.s.OPN, OP_K = c.s.OPK, kernel_str = c.s.kernel, SPLIT_K = c.s.split_k,
-       INDEXING = c.s.indexing, EDGE = c.s.edge,
+       INDEXING = c.s.indexing, EDGE = c.s.edge, PERMUTE = c.permute,
        is_A_col_major = c.a_col, is_B_col_major = c.b_col, is_D_col_major = c.d_col,
-       PERM_M = c.pM, PERM_N = c.pN, PERM_K = c.pK, cta_swizzle_str = c.sw, PERMUTE = c.permute)
+       PERM_M = c.pM, PERM_N = c.pN, PERM_K = c.pK, cta_swizzle_str = c.sw)
 
 # Many candidates have equal or nearly equal estimates (e.g. they differ only in the number of
 # stages, a swizzle or a layout that the model cannot tell apart), and trying them one after
