@@ -212,6 +212,11 @@ end
 const RANK = get(ENV, "GK_RANK", "time")
 RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
 
+# Phase 3 times each candidate with α on A's fragments and on the accumulators (where that
+# applies) and keeps the faster (GK_ALPHA_CHOICE=1, the default; see benchmark_problem); with 0,
+# only GK_ALPHA's placement.
+const ALPHA_CHOICE = get(ENV, "GK_ALPHA_CHOICE", "1") == "1"
+
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
@@ -806,9 +811,17 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         params = create_params(config)
-        args = prepare(problem, data...; params...)
-        push!(variants, (; kind = :ours, config, times = Float64[], clocks = Float64[],
-                           run = () -> execute(problem, data...; args...)))
+        # each candidate with α on A's fragments and, where that applies (β = 0, no split-K),
+        # on the accumulators: neither is faster everywhere (p8, 3 December 2026: the
+        # accumulators made TC28, TC30 and TC20 6-8 points faster on the RTX 2080 Ti, TC12 2-4
+        # points slower on both GPUs), so phase 3 keeps the faster per configuration (ALPHA)
+        placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
+                     ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
+        for alpha in placements
+            args = prepare(problem, data...; params..., ALPHA = alpha)
+            push!(variants, (; kind = :ours, config, alpha, times = Float64[], clocks = Float64[],
+                               run = () -> execute(problem, data...; args...)))
+        end
     end
 
     # warm-up: compile everything before the profiled runs
@@ -845,7 +858,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              padded_extents = collect(padded_extents),
                              unpadded_MNK = unpadded_MNK,
                              padded_MNK = padded_MNK,
-                             copy(config)...)
+                             copy(config)...,
+                             ALPHA = v.alpha)
         end
     end
 
@@ -884,6 +898,7 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     best_configs.baseline_clocks = Vector{Float64}[]
     best_configs.baseline_own_clocks = Vector{Float64}[]
     best_configs.padded_extents = Vector{Int}[]
+    hasproperty(best_configs, :ALPHA) || (best_configs.ALPHA = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 

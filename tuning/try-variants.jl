@@ -8,7 +8,8 @@
 # usage (from the repository root, on the GPU machine, with nothing else on the GPU):
 #   julia +1.11 --project=tuning tuning/try-variants.jl <thesis configs.arrow> [TCs] [out.csv] [set]
 #
-# TCs defaults to 9,10,11,12,13,14,19,20,22,24. With set = indexing, the variants are instead
+# TCs defaults to 9,10,11,12,13,14,19,20,22,24. With set = gap, see gap_variants (given a
+# sweep's configs.arrow, the fastest configuration per TC). With set = indexing, the variants are instead
 # the thesis configuration, the same with pipelined_async_3, and the best variant found so
 # far for TC12/20/22/24, each with both address arithmetics of the GETT layouts
 # (INDEXING = default, lean32). With set = edge, the variants are the thesis configuration
@@ -121,6 +122,27 @@ end
 edge_variants(tc) = Any[v("thesis, $e, $ix"; EDGE = e, INDEXING = ix)
                         for e in ("pad", "partial") for ix in ("default", "lean32")]
 
+# set = gap (3 December 2026): where our GEMM kernels lose instructions to cuBLAS. Given the best
+# configuration of a sweep (not a thesis file), the same with a register limit (MAXREGS, see
+# GemmKernels.MAXREGS: the best TC12 kernel on the RTX 4070 got 64 registers and spilled), with
+# α on the accumulators, and with other warp arrangements of the same block (larger warp tiles
+# load fewer fragments per MMA: our best TC12 kernel ran 64 × 16 warp tiles and executed 2.5
+# times cuBLAS's ldmatrix, whose warp tiles are 64 × 64)
+function gap_variants(tc, base)
+    list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
+    threads = 32 * base.WARPS_M * base.WARPS_N
+    for r in sort(unique([96, 128, 65536 ÷ threads]))
+        r <= 255 && push!(list, v("best, at most $r registers"; MAXREGS = r))
+    end
+    for (wm, wn) in ((2, 2), (1, 4), (4, 1), (2, 4), (4, 2), (1, 8), (8, 1), (4, 4))
+        (wm, wn) == (base.WARPS_M, base.WARPS_N) && continue
+        bm, bn = base.BLOCK_M ÷ wm, base.BLOCK_N ÷ wn
+        (bm >= base.OP_M && bn >= base.OP_N && bm % base.OP_M == 0 && bn % base.OP_N == 0) || continue
+        push!(list, v("best, $(wm)×$(wn) warps ($(bm)×$(bn) warp tiles)"; WARPS_M = wm, WARPS_N = wn))
+    end
+    return list
+end
+
 const WORKER_CODE = quote
     device_time(prof) = (events = DataFrame(prof.device); sum(events.stop .- events.start))
     const STATE = Ref{Any}(nothing)
@@ -145,6 +167,8 @@ const WORKER_CODE = quote
         (; problem, data, reference) = STATE[]
         VARIANT[] = nothing
         params = create_params(merge(config, (; SPLIT_K = split_k)))
+        # a register limit (set = gap), for the compilation only
+        isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = get(config, :MAXREGS, nothing))
         args = try
             prepare(problem, data...; params...)
         catch err
@@ -152,6 +176,7 @@ const WORKER_CODE = quote
             return (:error, first(sprint(showerror, err), 300))
         finally
             GemmKernels.Tensors.OVERRIDE_do_override = false
+            isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = nothing)
         end
         initialize_data(problem, data...; params...)
         valid = true
@@ -160,7 +185,14 @@ const WORKER_CODE = quote
         end
         synchronize()
         VARIANT[] = args
-        return (:ok, valid)
+        # the GEMM kernel's registers and local memory (spills), once it has run
+        regs = try
+            hk = args.plan.matmulPlan.linked
+            "$(CUDA.registers(hk)) registers, $(CUDA.memory(hk).local) bytes of local memory"
+        catch
+            ""
+        end
+        return (:ok, (valid, regs))
     end
 
     function measure_variant(samples)
@@ -214,8 +246,11 @@ function main()
     for tc in TCS
         problem = problems[tc]
         sel = filter(:name => ==(problem.name), configs)
-        nrow(sel) == 1 || (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
-        thesis = NamedTuple(first(sel))
+        # a sweep: its fastest successful configuration (set = gap)
+        "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
+        (nrow(sel) == 1 || (SET == "gap" && nrow(sel) > 1)) ||
+            (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
+        thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
 
         remotecall_fetch(setup_problem, w, problem)
@@ -224,21 +259,23 @@ function main()
         println("   cuTENSOR: $(round(cutensor * 1e6; digits=1)) μs with GETT forced, $(round(cutensor_own * 1e6; digits=1)) μs with its own choice")
 
         for var in (SET == "indexing" ? indexing_variants(tc) : SET == "edge" ? edge_variants(tc) :
-                    SET == "asyncdb" ? asyncdb_variants(tc) : variants(tc))
+                    SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
+                    variants(tc))
             (; label, overrides, split_k) = var
             config = merge(thesis, overrides)
             desc = repr_row(merge(config, (; SPLIT_K = split_k)))
             row = (; tc, label, split_k, config = desc, ours_us = NaN, cutensor_us = round(cutensor * 1e6; digits = 1),
                      relative_pct = NaN, cutensor_own_us = round(cutensor_own * 1e6; digits = 1),
-                     relative_own_pct = NaN, valid = false, outcome = "")
+                     relative_own_pct = NaN, valid = false, outcome = "", registers = "")
             try
                 status, info = remotecall_fetch(prepare_variant, w, config, split_k)
                 if status == :ok
+                    valid, regs = info
                     ours = remotecall_fetch(measure_variant, w, SAMPLES)
                     row = merge(row, (; ours_us = round(ours * 1e6; digits = 1),
                                         relative_pct = round(100 * cutensor / ours; digits = 1),
                                         relative_own_pct = round(100 * cutensor_own / ours; digits = 1),
-                                        valid = info, outcome = info ? "ok" : "invalid result"))
+                                        valid, outcome = valid ? "ok" : "invalid result", registers = regs))
                 else
                     row = merge(row, (; outcome = "$status: $(replace(info, r"\s+" => " "))"))
                 end
@@ -250,7 +287,7 @@ function main()
                 remotecall_fetch(setup_problem, w, problem)
             end
             println("   $(rpad(label * (split_k > 1 ? ", split-K $split_k" : ""), 48)) ",
-                    isnan(row.ours_us) ? row.outcome : "$(row.ours_us) μs ($(row.relative_pct)% of cuTENSOR's speed)$(row.valid ? "" : ", INVALID")")
+                    isnan(row.ours_us) ? row.outcome : "$(row.ours_us) μs ($(row.relative_pct)% of cuTENSOR's speed, $(row.relative_own_pct)% of its own choice's)$(row.valid ? "" : ", INVALID")$(isempty(row.registers) ? "" : "; " * row.registers)")
             push!(rows, row)
         end
         remotecall_fetch(release_problem, w)

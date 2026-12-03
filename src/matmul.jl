@@ -5,6 +5,11 @@ using Serialization, Scratch
 # folder of GemmKernels (shared by all its users, and never cleaned up). The tuner sets a
 # folder per run and problem, so that it can delete the kernels it no longer needs.
 const KERNEL_CACHE_DIR = Ref{Union{Nothing,String}}(nothing)
+
+# A limit on the registers per thread of the GEMM kernels (ptxas's maxrregcount), or nothing:
+# ptxas's own choice. An experiment: the tuner's best kernel for TCCG TC12 on the RTX 4070
+# (512 threads, so up to 128 registers) came out with 64 and spilled 16 bytes (3 December 2026).
+const MAXREGS = Ref{Union{Nothing,Int}}(nothing)
 # the cache file of the kernel planned last (the tuner keeps those of its best configurations)
 const LAST_KERNEL_CACHE_PATH = Ref{String}("")
 
@@ -141,7 +146,8 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     tt = Tuple{map(Core.Typeof, kernel_args)...}
     source = CUDA.GPUCompiler.methodinstance(F, tt)
     #config = CUDA.compiler_config(device())
-    config = CUDA.compiler_config(nothing; cap, maxthreads=threads)
+    config = MAXREGS[] === nothing ? CUDA.compiler_config(nothing; cap, maxthreads=threads) :
+                                     CUDA.compiler_config(nothing; cap, maxthreads=threads, maxregs=MAXREGS[])
     job = CUDA.GPUCompiler.CompilerJob(source, config)
 
     # compile or load from disk
@@ -151,7 +157,8 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # contain it), the target device, and the GemmKernels code (module_build_id
         # changes whenever GemmKernels or one of its dependencies is recompiled).
         id = hash((Base.module_build_id(GemmKernels), cap, typeof(kernel),
-                   conf, typeof(a), typeof(b), typeof(c), typeof(d), args...))
+                   conf, typeof(a), typeof(b), typeof(c), typeof(d), args...,
+                   MAXREGS[] === nothing ? () : (:maxregs, MAXREGS[])))
         tmpdir = something(KERNEL_CACHE_DIR[], get_scratch!(GemmKernels, "matmul_cache"))
         path = joinpath(tmpdir, "matmul_$(id).ptx")
         LAST_KERNEL_CACHE_PATH[] = path
