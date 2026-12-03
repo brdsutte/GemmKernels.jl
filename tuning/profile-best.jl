@@ -53,6 +53,8 @@ const PADDINGS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_PADD
 
 function profile_tc(tc, problem, config)
     data = allocate_data(problem)
+    # the permutation kernel's fastest variant per operand, as in the tuner
+    choose_permutations!(problem, data)
     initialize_data(problem, data...)
     reference = Array(calculate_reference(problem, data...))
 

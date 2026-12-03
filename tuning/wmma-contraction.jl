@@ -235,28 +235,50 @@ Base.length(it::ModelOrderIterator) = length(it.random)
 # problem's sweep starts, so that the workers starting up do not slow it down; it reports the
 # time, which compare-orders.jl adds to the model's runs)
 const MODEL_ORDERS = Dict{String, Any}()
+# The operands a problem's PERMUTE values permute, with their permutation into GEMM order:
+# (operand name, the tensor in `data` (A, B, ...), permutation)
+function permuted_operands(problem, data)
+    D, A, B = problem.modes
+    targetA, targetB = GemmKernels.Tensors.gemm_order(A, B, D)
+    permutes = permute_values(problem)
+    [(op, x, [findfirst(==(m), modes) for m in target])
+     for (op, x, modes, target) in (("A", data[1], A, targetA), ("B", data[2], B, targetB))
+     if any(v -> occursin(op, v), permutes)]
+end
+
+# Choose the fastest variant of the permutation kernel for each operand a problem's PERMUTE
+# values permute (Tensors.choose_permute_variant!; kept for the rest of this process's runs,
+# see Tensors.PERMUTE_VARIANT), on `data` (A, B, ...), and log every variant's time. The
+# measurement worker does this before it times a problem's permutations; tune.jl's phase 3
+# (and profile-best.jl) in their own process, which measured permuted configurations with the
+# default variant before (3 December 2026: TC14's best on the RTX 2080 Ti, 928 μs in the sweep
+# with the two-element kernel, came out at 1015 μs in phase 3).
+function choose_permutations!(problem, data)
+    isdefined(GemmKernels.Tensors, :choose_permute_variant!) || return
+    for (op, x, perm) in permuted_operands(problem, data)
+        dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
+        try
+            timed = GemmKernels.Tensors.choose_permute_variant!(dst, x, perm)
+            @info "Permuting $op of $(problem.name): " * join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", ")
+        finally
+            CUDA.unsafe_free!(dst)
+        end
+    end
+end
+
 # The time of permuting A and B into GEMM order (Tensors.permute_tensor!, as ALGO_TGETT does),
 # on the measurement worker's data for the problem (allocated by prepare_problem, padded to the
 # largest padding), for the cost model (ModelOrder.MEASURED_PERMUTE): operand => (μs, elements,
-# SM clock in MHz). Only the operands some PERMUTE value permutes.
+# SM clock in MHz). Only the operands some PERMUTE value permutes, each with the fastest
+# variant of the permutation kernel (choose_permutations!).
 function measure_permutations(problem)
     out = Dict{String, NTuple{3, Float64}}()
     state = prepared_state[]
     (state === nothing || !hasproperty(state, :data)) && return out
-    D, A, B = problem.modes
-    targetA, targetB = GemmKernels.Tensors.gemm_order(A, B, D)
-    permutes = permute_values(problem)
-    for (op, x, modes, target) in (("A", state.data[1], A, targetA), ("B", state.data[2], B, targetB))
-        any(v -> occursin(op, v), permutes) || continue
-        perm = [findfirst(==(m), modes) for m in target]
+    choose_permutations!(problem, state.data)
+    for (op, x, perm) in permuted_operands(problem, state.data)
         dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
         try
-            # the fastest variant of the permutation kernel for this permutation (kept for the
-            # rest of this worker's runs; see Tensors.PERMUTE_VARIANT)
-            if isdefined(GemmKernels.Tensors, :choose_permute_variant!)
-                timed = GemmKernels.Tensors.choose_permute_variant!(dst, x, perm)
-                @info "Permuting $op of $(problem.name): " * join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", ")
-            end
             GemmKernels.Tensors.permute_tensor!(dst, x, perm)
             synchronize()
             t = minimum(CUDA.@elapsed(GemmKernels.Tensors.permute_tensor!(dst, x, perm)) for _ in 1:5)

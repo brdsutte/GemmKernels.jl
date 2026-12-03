@@ -893,6 +893,9 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
         set_kernel_cache(kernel_cache_dir(kernel_cache_run, problem))
 
         data = allocate_data(problem)
+        # the permutation kernel's fastest variant per operand, as the measurement worker
+        # chose it in phase 2 (this process has not chosen; see choose_permutations!)
+        choose_permutations!(problem, data)
 
         baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks =
             benchmark_problem(problem, problem_idx, data, candidate_configs, p)
