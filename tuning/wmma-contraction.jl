@@ -178,6 +178,13 @@ const PERMUTE_VALUES = String.(strip.(split(get(ENV, "GK_PERMUTE", "none,A,B,AB"
 permute_values(problem) = ModelOrder.permute_options(ModelOrder.Problem(problem.name, collect(problem.extents)),
                                                      PERMUTE_VALUES)
 
+# Where the contractions' α is applied (GK_ALPHA; Tensors.ALPHA_PLACEMENT): "fragments" (the
+# default, every fragment of A) or "accumulators" (once, before D is stored, where β = 0 and
+# without split-K). Set in every process that includes this file (the tuner and its workers).
+const ALPHA_PLACEMENT = Symbol(get(ENV, "GK_ALPHA", "fragments"))
+ALPHA_PLACEMENT in (:fragments, :accumulators) || error("GK_ALPHA must be fragments or accumulators, not $ALPHA_PLACEMENT")
+isdefined(GemmKernels.Tensors, :ALPHA_PLACEMENT) && (GemmKernels.Tensors.ALPHA_PLACEMENT[] = ALPHA_PLACEMENT)
+
 # The order in which configurations are tried (GK_STRATEGY): "random" (the default: a random
 # permutation of the whole space), or "model" (first the configurations a cost model rates
 # best, with every 10th one taken from the random order, then the rest in random order; see

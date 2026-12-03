@@ -34,9 +34,12 @@ const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 # kept in local memory, and the kernels loaded them from there in every block (3.9-5.2 million
 # local loads, 8-11% of the instructions, for TCCG TC14's and TC28's permutations on the RTX
 # 4070, 3 December 2026; cuTENSOR's permutations executed 4-14 times fewer instructions).
+# Inlined: as a call of its own (a generated function is not inlined by default), with its
+# tuples passed through the stack, it made the row kernel 1.3-2.4 times slower and the tiled
+# ones up to 2.2 times (p7, 3 December).
 @generated function permute_base_masked(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
                                         dstride::NTuple{N,Int32}, skip::NTuple{N,Bool}) where N
-    body = Expr(:block, :(src_off = Int32(0)), :(dst_off = Int32(0)))
+    body = Expr(:block, Expr(:meta, :inline), :(src_off = Int32(0)), :(dst_off = Int32(0)))
     for i in 1:N
         push!(body.args, quote
             if !(@inbounds skip[$i])
@@ -53,9 +56,9 @@ const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 end
 
 # the offset of index r (0-based) of the modes with extents `qext` and strides `qstride`, taken
-# together (the first fastest), unrolled at compile time (see permute_base_masked)
+# together (the first fastest), unrolled at compile time and inlined (see permute_base_masked)
 @generated function permute_offset(r::Int32, qext::NTuple{K,Int32}, qstride::NTuple{K,Int32}) where K
-    body = Expr(:block, :(off = Int32(0)))
+    body = Expr(:block, Expr(:meta, :inline), :(off = Int32(0)))
     for k in 1:K
         push!(body.args, quote
             e = @inbounds qext[$k]
