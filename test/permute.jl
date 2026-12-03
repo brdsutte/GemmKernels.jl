@@ -42,42 +42,53 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             view_src = reshape(view(buffer, 1:prod(size)), size)
             Tensors.permute_tensor!(dst, view_src, perm)
             @test Array(dst) == permutedims(Array(view_src), perm)
-            # two elements per thread (permute_tiled_pairs_kernel), where that applies
-            fill!(dst, 0)
-            Tensors.permute_tensor!(dst, src, perm; pairs = true)
-            @test Array(dst) == permutedims(Array(src), perm)
+            # every variant of the tiled transpose (PERMUTE_VARIANT), where they apply
+            for qmerge in (false, true), shape in (:square, :cost), pairs in (false, true)
+                fill!(dst, 0)
+                Tensors.permute_tensor!(dst, src, perm; variant = (; qmerge, shape, pairs))
+                @test Array(dst) == permutedims(Array(src), perm)
+            end
         end
 
-        @testcase "permute_tensor! with two elements per thread" begin
-            # applies: 2-byte elements, even extents of both stride-1 modes, aligned
+        @testcase "permute_tensor! variants" begin
+            pairs = (qmerge = false, shape = :square, pairs = true)
+            merged = (qmerge = true, shape = :square, pairs = false)
+            launched(dst, src, perm, v) = Tensors.permute_tensor!(dst, src, perm; variant = v, dry = true)
+            # two elements per thread: 2-byte elements, even extents of both stride-1 modes, aligned
             for (size, perm) in [((72, 72, 72, 72), (2, 4, 1, 3)), ((72, 72, 72, 72), (3, 1, 4, 2)),
                                  ((312, 64, 40), (2, 1, 3)), ((6, 5, 4, 3, 2), (5, 4, 3, 2, 1))]
                 src = CUDA.rand(Float16, size)
                 dst = CuArray{Float16}(undef, ntuple(i -> size[perm[i]], length(perm)))
-                @test Tensors.permute_tensor!(dst, src, perm; pairs = true, dry = true)
-                Tensors.permute_tensor!(dst, src, perm; pairs = true)
-                @test Array(dst) == permutedims(Array(src), perm)
+                @test launched(dst, src, perm, pairs)[1] == :pairs
+                @test launched(dst, src, perm, merge(pairs, (; qmerge = true)))[1] == :pairs
             end
-            # does not apply: odd extents, 4-byte elements, a misaligned view, rows
-            @test !Tensors.permute_tensor!(CuArray{Float16}(undef, 7, 5), CUDA.rand(Float16, 5, 7), (2, 1); pairs = true, dry = true)
-            @test !Tensors.permute_tensor!(CuArray{Float32}(undef, 8, 6), CUDA.rand(Float32, 6, 8), (2, 1); pairs = true, dry = true)
+            @test launched(CuArray{Float16}(undef, 7, 5), CUDA.rand(Float16, 5, 7), (2, 1), pairs)[1] == :tiled
+            @test launched(CuArray{Float32}(undef, 8, 6), CUDA.rand(Float32, 6, 8), (2, 1), pairs)[1] == :tiled
             buffer = CUDA.rand(Float16, 6 * 8 + 1)
             odd = reshape(view(buffer, 2:6 * 8 + 1), 6, 8)
             dst = CuArray{Float16}(undef, 8, 6)
-            @test !Tensors.permute_tensor!(dst, odd, (2, 1); pairs = true, dry = true)
-            Tensors.permute_tensor!(dst, odd, (2, 1); pairs = true)
+            @test launched(dst, odd, (2, 1), pairs)[1] == :tiled
+            Tensors.permute_tensor!(dst, odd, (2, 1); variant = pairs)
             @test Array(dst) == permutedims(Array(odd), (2, 1))
-            @test !Tensors.permute_tensor!(CuArray{Float16}(undef, 8, 2, 6), CUDA.rand(Float16, 8, 6, 2), (1, 3, 2); pairs = true, dry = true)
-            # the choice: kept per element type and permutation, and used by default
+            # no tiled transpose: rows
+            @test launched(CuArray{Float16}(undef, 8, 2, 6), CUDA.rand(Float16, 8, 6, 2), (1, 3, 2), pairs) === nothing
+            # dst's leading modes merged (TC28's A) or not
             src = CUDA.rand(Float16, 72, 72, 72, 72)
             dst = similar(src)
-            one, two = Tensors.choose_permute_variant!(dst, src, (2, 4, 1, 3))
-            @test one > 0 && two > 0
-            @test Tensors.PERMUTE_PAIRS[(Float16, (2, 4, 1, 3))] == (two < one)
+            @test launched(dst, src, (2, 4, 1, 3), merged)[1:2] == (:q, (2, 4))
+            @test launched(dst, src, (2, 4, 1, 3), Tensors.PERMUTE_VARIANT_DEFAULT)[1:2] == (:tiled, (2,))
+            # the choice: the fastest variant, kept per element type and permutation, used by default
+            timed = Tensors.choose_permute_variant!(dst, src, (2, 4, 1, 3))
+            @test length(timed) >= 4 && issorted(last.(timed)) && all(t -> t > 0, last.(timed))
+            @test Tensors.PERMUTE_VARIANT[(Float16, (2, 4, 1, 3))] == first(first(timed))
             fill!(dst, 0)
             Tensors.permute_tensor!(dst, src, (2, 4, 1, 3))
             @test Array(dst) == permutedims(Array(src), (2, 4, 1, 3))
-            delete!(Tensors.PERMUTE_PAIRS, (Float16, (2, 4, 1, 3)))
+            delete!(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3)))
+            # rows only: the default, timed
+            src = CUDA.rand(Float16, 8, 6, 2)
+            @test first.(Tensors.choose_permute_variant!(similar(src, 8, 2, 6), src, (1, 3, 2))) == [Tensors.PERMUTE_VARIANT_DEFAULT]
+            delete!(Tensors.PERMUTE_VARIANT, (Float16, (1, 3, 2)))
         end
 
         @testcase "permute_tensor! $T $(size) $perm" for T in (Float32, Float64),

@@ -251,11 +251,11 @@ function measure_permutations(problem)
         perm = [findfirst(==(m), modes) for m in target]
         dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
         try
-            # one or two elements per thread, whichever is faster for this permutation (kept for
-            # the rest of this worker's runs)
+            # the fastest variant of the permutation kernel for this permutation (kept for the
+            # rest of this worker's runs; see Tensors.PERMUTE_VARIANT)
             if isdefined(GemmKernels.Tensors, :choose_permute_variant!)
-                one, two = GemmKernels.Tensors.choose_permute_variant!(dst, x, perm)
-                @info "Permuting $op of $(problem.name): $(round(1e6 * one; digits = 1)) μs with one element per thread, $(isnan(two) ? "n/a" : string(round(1e6 * two; digits = 1)) * " μs") with two"
+                timed = GemmKernels.Tensors.choose_permute_variant!(dst, x, perm)
+                @info "Permuting $op of $(problem.name): " * join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", ")
             end
             GemmKernels.Tensors.permute_tensor!(dst, x, perm)
             synchronize()
