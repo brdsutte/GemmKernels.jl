@@ -105,12 +105,33 @@ function permuted_problem(p::Problem, permute::AbstractString)
     B2 = occursin('B', permute) ? vcat(K, N) : B
     Problem(join(join.([D, A2, B2], '.'), '-'), p.extents)
 end
+# Measured permutations: the tuner times Tensors.permute_tensor! on each operand of a problem
+# before its clock starts (tuning/tune.jl, measure_permutations), and the model then uses those
+# times instead of the estimate above: problem name => "A" or "B" => (μs, elements of the
+# measured tensor, SM clock in MHz during the measurement). Our permutation kernel ran 2-9 times
+# slower than a copy at first (3 December 2026), which made the estimate rank permuted
+# configurations too high and cost TC19 and TC20 part of their sweep time.
+const MEASURED_PERMUTE = Dict{String, Dict{String, NTuple{3, Float64}}}()
+
 # the cycles the permutations take (`padded`: the padded extents, per mode)
 function permute_cycles(p::Problem, permute::AbstractString, padded, gpu::GPUInfo; elsize = 2)
     permute == "none" && return 0.0
     D, A, B = p.modes
-    elements = (occursin('A', permute) ? prod(padded[A]) : 0) + (occursin('B', permute) ? prod(padded[B]) : 0)
-    2 * elements * elsize / (gpu.dram_bytes * PERMUTE_EFFICIENCY)
+    measured = get(MEASURED_PERMUTE, p.name, nothing)
+    estimated = 0           # elements of the operands without a measurement
+    cycles = 0.0            # of the operands with one, scaled to the padded size
+    for (op, modes) in (("A", A), ("B", B))
+        occursin(op, permute) || continue
+        elements = prod(padded[modes])
+        m = measured === nothing ? nothing : get(measured, op, nothing)
+        if m === nothing
+            estimated += elements
+        else
+            us, measured_elements, mhz = m
+            cycles += us * mhz * elements / measured_elements
+        end
+    end
+    (estimated == 0 ? 0.0 : 2 * estimated * elsize / (gpu.dram_bytes * PERMUTE_EFFICIENCY)) + cycles
 end
 # the PERMUTE values worth trying: an operand already in GEMM order is never permuted
 function permute_options(p::Problem, values)

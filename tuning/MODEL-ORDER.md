@@ -251,6 +251,14 @@ GEMM order. This adds no measured times to the model: the 80% is a property of t
 (a plain copy reached 78-88% on an RTX 2080 Ti and an RTX 4070). Ranking now runs on several
 threads, as the permuted variants multiply its work by up to four.
 
+The first P1 sweep (3 December) showed our permutation kernel 2-9 times slower than a copy, so
+the 80% estimate ranked permuted configurations too high, and TC19 and TC20 lost part of their
+sweep time to them. Since then the tuner times `Tensors.permute_tensor!` on each operand on the
+GPU before a problem's clock starts (`measure_permutations`, printed as "permutations into GEMM
+order"), and the model uses those times (`MEASURED_PERMUTE`, scaled to each configuration's
+padding) instead of the estimate. The estimate remains where nothing was measured (e.g.
+`replay-order.jl`, `check-model-order.jl`).
+
 ## Evaluation
 
 1. **Replay** (`tuning/replay-order.jl`) against earlier random sweeps on the RTX 6000 Ada

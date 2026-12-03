@@ -1,77 +1,150 @@
 using CUDA
 
+# 32-bit integer literals in the kernels (1I32 == Int32(1)), so that index arithmetic stays 32-bit
+struct Int32Literal end
+const I32 = Int32Literal()
+Base.:(*)(x::Integer, ::Int32Literal) = Int32(x)
+
 # Permuting dense column-major tensors on the GPU: dst = permutedims(src, perm), as the
 # transposition step of ALGO_TGETT (see contraction.jl). CUDA.jl's generic permutedims! reads
 # or writes with a stride and runs 3.5-38 times slower than a plain copy of the tensor on the
 # TCCG operands (RTX 2080 Ti and RTX 4070, 2 December 2026); these kernels read and write
 # contiguously:
-# - when the stride-1 mode stays first (perm[1] == 1), every thread copies one element, and
-#   consecutive threads handle consecutive elements of that mode in both tensors;
-# - otherwise, a thread block transposes a 32 x 32 tile of src's stride-1 mode and the mode
-#   that becomes dst's stride-1 mode through shared memory, as in a matrix transpose, for one
-#   combination of the other modes.
+# - when the stride-1 mode stays first (perm[1] == 1), a warp copies whole rows of that mode, in
+#   both tensors contiguous;
+# - otherwise, a thread block transposes a tile of src's stride-1 mode and the mode that becomes
+#   dst's stride-1 mode through shared memory, as in a matrix transpose, for one combination
+#   of the other modes.
+# Modes that stay next to each other, in the same order, are merged first (fewer, longer modes).
+#
+# A first version computed every block's position with 64-bit divisions in every thread, and
+# copied one element per thread in the first case: 2-9 times slower than a copy on the RTX 2080
+# Ti, 2-3 times on the RTX 4070 (3 December 2026), where 64-bit division is emulated and slow.
+# Now the indices are 32-bit, the tile's position comes from the grid's y and z, the other
+# modes' offsets are computed once per block (tiles) or per warp and row (rows), and a thread
+# copies 4-16 elements.
 
-const PERMUTE_TILE = 32
-const PERMUTE_ROWS = 8          # threads per block: PERMUTE_TILE x PERMUTE_ROWS
+const PERMUTE_ROWS = 8          # warps per block (threads: 32 x PERMUTE_ROWS)
+const PERMUTE_ROWS_PER_WARP = 4 # rows a warp copies in the first case
+const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
 
-# the offsets in src and dst of the element whose indices in the modes other than `skip` are
-# given by `rest` (0-based, counted over those modes in src order)
-@inline function permute_base(rest, ext::NTuple{N,Int}, sstride::NTuple{N,Int},
-                              dstride::NTuple{N,Int}, skip1, skip2) where N
-    src_off = 0
-    dst_off = 0
+# the offsets in src and dst of the element whose indices in the modes other than `skip1` and
+# `skip2` are given by `rest` (0-based, counted over those modes in src order)
+@inline function permute_base(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                              dstride::NTuple{N,Int32}, skip1, skip2) where N
+    src_off = 0I32
+    dst_off = 0I32
     for i in 1:N
         (i == skip1 || i == skip2) && continue
-        idx = rest % ext[i]
-        rest = rest ÷ ext[i]
-        src_off += idx * sstride[i]
-        dst_off += idx * dstride[i]
+        e = @inbounds ext[i]
+        idx = rest % e
+        rest = rest ÷ e
+        src_off += idx * @inbounds sstride[i]
+        dst_off += idx * @inbounds dstride[i]
     end
     return src_off, dst_off
 end
 
-function permute_tiled_kernel(dst, src, ext::NTuple{N,Int}, sstride::NTuple{N,Int},
-                              dstride::NTuple{N,Int}, q::Int, tiles1::Int, tilesq::Int) where N
+# grid: x the combination of the other modes, y the tile along src's mode 1, z the tile along
+# mode q (dst's mode 1); TILE x TILE elements per block
+function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                              dstride::NTuple{N,Int32}, q::Int, ::Val{TILE}) where {N, TILE}
     T = eltype(dst)
-    tile = CuStaticSharedArray(T, (PERMUTE_TILE + 1, PERMUTE_TILE))
-    b = blockIdx().x - 1
-    t1 = b % tiles1; b ÷= tiles1
-    tq = b % tilesq; b ÷= tilesq
-    src_base, dst_base = permute_base(b, ext, sstride, dstride, 1, q)
-    tx = threadIdx().x
-    ty = threadIdx().y
+    # pad the tile's columns by 4 bytes, so that reading a row of it is free of bank conflicts
+    tile = CuStaticSharedArray(T, (TILE + max(1, 4 ÷ sizeof(T)), TILE))
+    rest = blockIdx().x - 1I32
+    t1 = (blockIdx().y - 1I32) * Int32(TILE)
+    tq = (blockIdx().z - 1I32) * Int32(TILE)
+    src_base, dst_base = permute_base(rest, ext, sstride, dstride, 1, q)
+    tx = threadIdx().x          # 1:32
+    ty = threadIdx().y          # 1:PERMUTE_ROWS
+    e1 = @inbounds ext[1]
+    eq = @inbounds ext[q]
+    sq = @inbounds sstride[q]
+    d1 = @inbounds dstride[1]
 
     # read: consecutive threads along src's stride-1 mode
-    i1 = t1 * PERMUTE_TILE + tx
-    for k in 0:(PERMUTE_TILE ÷ PERMUTE_ROWS - 1)
-        iq = tq * PERMUTE_TILE + ty + k * PERMUTE_ROWS
-        if i1 <= ext[1] && iq <= ext[q]
-            @inbounds tile[tx, ty + k * PERMUTE_ROWS] = src[src_base + (i1 - 1) + (iq - 1) * sstride[q] + 1]
+    for c in 0I32:Int32(TILE ÷ 32 - 1)
+        x = c * 32I32 + tx                      # 1:TILE
+        i1 = t1 + x
+        for k in 0I32:Int32(TILE ÷ PERMUTE_ROWS - 1)
+            y = k * Int32(PERMUTE_ROWS) + ty    # 1:TILE
+            iq = tq + y
+            if i1 <= e1 && iq <= eq
+                @inbounds tile[x, y] = src[src_base + i1 + (iq - 1I32) * sq]
+            end
         end
     end
     sync_threads()
 
     # write: consecutive threads along mode q, dst's stride-1 mode
-    iq = tq * PERMUTE_TILE + tx
-    for k in 0:(PERMUTE_TILE ÷ PERMUTE_ROWS - 1)
-        i1 = t1 * PERMUTE_TILE + ty + k * PERMUTE_ROWS
-        if i1 <= ext[1] && iq <= ext[q]
-            @inbounds dst[dst_base + (iq - 1) + (i1 - 1) * dstride[1] + 1] = tile[ty + k * PERMUTE_ROWS, tx]
+    for c in 0I32:Int32(TILE ÷ 32 - 1)
+        y = c * 32I32 + tx
+        iq = tq + y
+        for k in 0I32:Int32(TILE ÷ PERMUTE_ROWS - 1)
+            x = k * Int32(PERMUTE_ROWS) + ty
+            i1 = t1 + x
+            if i1 <= e1 && iq <= eq
+                @inbounds dst[dst_base + iq + (i1 - 1I32) * d1] = tile[x, y]
+            end
         end
     end
     return
 end
 
-function permute_rows_kernel(dst, src, ext::NTuple{N,Int}, sstride::NTuple{N,Int},
-                             dstride::NTuple{N,Int}, chunks::Int) where N
-    b = blockIdx().x - 1
-    chunk = b % chunks; b ÷= chunks
-    src_base, dst_base = permute_base(b, ext, sstride, dstride, 1, 0)
-    i1 = chunk * blockDim().x + threadIdx().x
-    if i1 <= ext[1]
-        @inbounds dst[dst_base + i1] = src[src_base + i1]
+# grid: x groups of PERMUTE_ROWS * PERMUTE_ROWS_PER_WARP rows (combinations of modes 2:N), y
+# segments of PERMUTE_SEGMENT elements of mode 1; a warp copies PERMUTE_ROWS_PER_WARP rows
+function permute_rows_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                             dstride::NTuple{N,Int32}, rows::Int32) where N
+    lane = threadIdx().x        # 1:32
+    warp = threadIdx().y - 1I32
+    e1 = @inbounds ext[1]
+    e2 = @inbounds ext[2]
+    d2 = @inbounds dstride[2]
+    first_i = (blockIdx().y - 1I32) * Int32(PERMUTE_SEGMENT)
+    last_i = min(e1, first_i + Int32(PERMUTE_SEGMENT))
+    r = ((blockIdx().x - 1I32) * Int32(PERMUTE_ROWS) + warp) * Int32(PERMUTE_ROWS_PER_WARP)
+    r < rows || return
+    # rows are consecutive in src (mode 1 first, then modes 2:N in order): row r starts at r * e1
+    src_off = r * e1
+    _, dst_off = permute_base(r, ext, sstride, dstride, 1, 0)
+    i2 = r % e2                 # the row's index in mode 2, to step to the next row
+    for _ in 1:PERMUTE_ROWS_PER_WARP
+        i = first_i + lane
+        while i <= last_i
+            @inbounds dst[dst_off + i] = src[src_off + i]
+            i += 32I32
+        end
+        r += 1I32
+        r < rows || break
+        src_off += e1
+        i2 += 1I32
+        if i2 < e2
+            dst_off += d2
+        else
+            # a carry into the next modes: recompute
+            i2 = 0I32
+            _, dst_off = permute_base(r, ext, sstride, dstride, 1, 0)
+        end
     end
     return
+end
+
+# the permutation with modes merged that stay next to each other, in the same order, in dst:
+# the merged extents in src order, and the merged permutation
+function merge_permuted_modes(ext::NTuple{N,Int}, perm::NTuple{N,Int}) where N
+    groups = Vector{Vector{Int}}()          # runs of consecutive src modes, in dst order
+    for p in perm
+        if !isempty(groups) && last(groups[end]) + 1 == p
+            push!(groups[end], p)
+        else
+            push!(groups, [p])
+        end
+    end
+    order = sortperm(first.(groups))        # the groups in src order
+    mext = [prod(ext[g]; init = 1) for g in groups[order]]
+    mperm = invperm(order)                  # dst's merged modes, as positions in src order
+    return mext, mperm
 end
 
 export permute_tensor!
@@ -88,24 +161,41 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm)
     size(dst) == ntuple(i -> size(src, perm[i]), N) ||
         throw(DimensionMismatch("dst has size $(size(dst)), not $(ntuple(i -> size(src, perm[i]), N)) = permutedims(src, $perm)"))
     isempty(src) && return dst
-    ext = size(src)
-    sstride = ntuple(i -> prod(ext[1:i-1]; init = 1), N)
-    dext = size(dst)
-    dstride_dst = ntuple(j -> prod(dext[1:j-1]; init = 1), N)
-    # dst's stride of every mode, in src's order of the modes
-    iperm = invperm(perm)
-    dstride = ntuple(i -> dstride_dst[iperm[i]], N)
-    q = perm[1]
-    rest = prod(ext[i] for i in 1:N if i != 1 && i != q; init = 1)
+    mext, mperm = merge_permuted_modes(size(src), perm)
+    M = length(mext)
+    # one mode left: the permutation keeps the order, a copy
+    M == 1 && return copyto!(dst, src)
+    # 32-bit indices (and the grid's y and z dimensions) suffice for the TCCG operands; larger
+    # tensors use CUDA.jl's permutedims!
+    length(src) < typemax(Int32) || return permutedims!(dst, src, perm)
+    sstride = ntuple(i -> prod(mext[1:i-1]; init = 1), M)
+    dext = mext[mperm]
+    dstride_dst = ntuple(j -> prod(dext[1:j-1]; init = 1), M)
+    # dst's stride of every merged mode, in src's order of the modes
+    imperm = invperm(mperm)
+    dstride = ntuple(i -> dstride_dst[imperm[i]], M)
+    ext32 = ntuple(i -> Int32(mext[i]), M)
+    sstride32 = ntuple(i -> Int32(sstride[i]), M)
+    dstride32 = ntuple(i -> Int32(dstride[i]), M)
+    q = mperm[1]
     if q == 1
-        threads = min(256, 32 * cld(ext[1], 32))
-        chunks = cld(ext[1], threads)
-        @cuda threads = threads blocks = chunks * rest permute_rows_kernel(dst, src, ext, sstride, dstride, chunks)
+        rows = prod(mext[2:end]; init = 1)
+        per_block = PERMUTE_ROWS * PERMUTE_ROWS_PER_WARP
+        segments = cld(mext[1], PERMUTE_SEGMENT)
+        segments <= 65535 || return permutedims!(dst, src, perm)
+        @cuda threads = (32, PERMUTE_ROWS) blocks = (cld(rows, per_block), segments) permute_rows_kernel(
+            dst, src, ext32, sstride32, dstride32, Int32(rows))
     else
-        tiles1 = cld(ext[1], PERMUTE_TILE)
-        tilesq = cld(ext[q], PERMUTE_TILE)
-        @cuda threads = (PERMUTE_TILE, PERMUTE_ROWS) blocks = tiles1 * tilesq * rest permute_tiled_kernel(
-            dst, src, ext, sstride, dstride, q, tiles1, tilesq)
+        rest = prod(mext[i] for i in 1:M if i != 1 && i != q; init = 1)
+        # 64 x 64 tiles, unless 32 x 32 ones waste clearly fewer threads on partial tiles
+        # (extents such as 72: 56% of a 32 x 32 tile's threads busy, 32% of a 64 x 64 one's)
+        used(t) = mext[1] / (cld(mext[1], t) * t) * mext[q] / (cld(mext[q], t) * t)
+        tile = used(64) >= used(32) - 0.05 ? 64 : 32
+        tiles1 = cld(mext[1], tile)
+        tilesq = cld(mext[q], tile)
+        (tiles1 <= 65535 && tilesq <= 65535) || return permutedims!(dst, src, perm)
+        @cuda threads = (32, PERMUTE_ROWS) blocks = (rest, tiles1, tilesq) permute_tiled_kernel(
+            dst, src, ext32, sstride32, dstride32, q, Val(tile))
     end
     return dst
 end

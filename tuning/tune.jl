@@ -1497,6 +1497,23 @@ function main()
                     measurement_worker[] = nothing
                 end
             end
+            # the cost model's permutation times (PERMUTE): measured on the GPU, before the
+            # problem's clock starts (see ModelOrder.MEASURED_PERMUTE)
+            if STRATEGY == "model" && measurement_worker[] !== nothing && permute_values(problem) != ["none"] &&
+               !haskey(ModelOrder.MEASURED_PERMUTE, problem.name)
+                measured = try
+                    r = remotecall_until(measure_permutations, measurement_worker[], problem; timeout=120)
+                    r === nothing ? nothing : r[2]
+                catch err
+                    @warn "Could not measure the permutations of $problem: $(sprint(Base.showerror, err))"
+                    nothing
+                end
+                if measured !== nothing && !isempty(measured)
+                    ModelOrder.MEASURED_PERMUTE[problem.name] = measured
+                    println(" - permutations into GEMM order: " *
+                            join(["$op $(round(us; digits = 1)) μs" for (op, (us, _, _)) in sort(collect(measured))], ", "))
+                end
+            end
             # a measurement worker that failed to start is started by the measurement task,
             # within the problem's time
             initial_measurement_worker = measurement_worker[]

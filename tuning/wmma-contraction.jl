@@ -216,6 +216,35 @@ Base.length(it::ModelOrderIterator) = length(it.random)
 # problem's sweep starts, so that the workers starting up do not slow it down; it reports the
 # time, which compare-orders.jl adds to the model's runs)
 const MODEL_ORDERS = Dict{String, Any}()
+# The time of permuting A and B into GEMM order (Tensors.permute_tensor!, as ALGO_TGETT does),
+# on the measurement worker's data for the problem (allocated by prepare_problem, padded to the
+# largest padding), for the cost model (ModelOrder.MEASURED_PERMUTE): operand => (μs, elements,
+# SM clock in MHz). Only the operands some PERMUTE value permutes.
+function measure_permutations(problem)
+    out = Dict{String, NTuple{3, Float64}}()
+    state = prepared_state[]
+    (state === nothing || !hasproperty(state, :data)) && return out
+    D, A, B = problem.modes
+    targetA, targetB = GemmKernels.Tensors.gemm_order(A, B, D)
+    permutes = permute_values(problem)
+    for (op, x, modes, target) in (("A", state.data[1], A, targetA), ("B", state.data[2], B, targetB))
+        any(v -> occursin(op, v), permutes) || continue
+        perm = [findfirst(==(m), modes) for m in target]
+        dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
+        try
+            GemmKernels.Tensors.permute_tensor!(dst, x, perm)
+            synchronize()
+            t = minimum(CUDA.@elapsed(GemmKernels.Tensors.permute_tensor!(dst, x, perm)) for _ in 1:5)
+            mhz = sm_clock()
+            isfinite(mhz) || (mhz = attribute(device(), CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE) / 1000)
+            out[op] = (1e6 * t, Float64(length(x)), mhz)
+        finally
+            CUDA.unsafe_free!(dst)
+        end
+    end
+    return out
+end
+
 function model_order(problem)
     get!(MODEL_ORDERS, problem.name) do
         gpu = model_gpu()

@@ -22,7 +22,13 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                 ((72, 24, 16, 8), (2, 4, 1, 3)), ((9, 8, 7, 6), (3, 1, 4, 2)),
                 ((6, 5, 4, 3, 2), (5, 4, 3, 2, 1)), ((33, 2, 70), (3, 1, 2)),
                 ((4, 3, 5, 2, 3, 2), (2, 4, 6, 1, 3, 5)), ((7, 6, 5), (1, 2, 3)),
-                ((312, 64, 40), (2, 1, 3))]
+                ((312, 64, 40), (2, 1, 3)),
+                # modes merged (they stay next to each other), 64 x 64 and 32 x 32 tiles,
+                # rows longer than a segment, mode-2 carries, the TCCG TC20 and TC28 permutations
+                ((9, 4, 6, 5), (4, 2, 3, 1)), ((40, 2, 2, 3), (1, 4, 2, 3)), ((130, 70, 3), (2, 1, 3)),
+                ((72, 72, 72, 72), (4, 2, 3, 1)), ((72, 72, 72, 72), (1, 3, 2, 4)),
+                ((72, 72, 72, 72), (2, 4, 1, 3)), ((1100, 3, 2), (1, 3, 2)), ((2, 1300), (2, 1)),
+                ((8, 1, 8, 1), (1, 2, 4, 3)), ((1, 4, 3, 9, 3), (2, 4, 5, 3, 1))]
             src = CUDA.rand(Float16, size)
             dst = CuArray{Float16}(undef, ntuple(i -> size[perm[i]], length(perm)))
             Tensors.permute_tensor!(dst, src, perm)
