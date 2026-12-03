@@ -84,6 +84,18 @@ isinteractive() || include("wmma-contraction.jl")
 # (or reached the time limit). GK_EXHAUSTIVE=1 continues, e.g. to compare search orders.
 const EXHAUSTIVE = get(ENV, "GK_EXHAUSTIVE", "0") == "1"
 
+# What "beating the baseline" means, i.e. when a problem is fast enough (without GK_EXHAUSTIVE):
+# GK_TARGET=gett (the default, as for the paper's sweeps): faster than cuTENSOR with GETT
+# forced; own: faster than cuTENSOR with its own choice of algorithm (its heuristics); best:
+# faster than both. cuTENSOR with GETT forced can be far slower than its own choice (22.2 ms
+# against 0.86 ms for TCCG TC14 on an RTX 2080 Ti, 3 December 2026), so with gett a sweep could
+# stop long before reaching cuTENSOR's best. Only this decision changes: the limit beyond which
+# a configuration counts as slow stays 3 times the forced-GETT time.
+const TARGET = get(ENV, "GK_TARGET", "gett")
+TARGET in ("gett", "own", "best") || error("GK_TARGET must be gett, own or best, not $TARGET")
+stop_target(gett, own) = TARGET == "gett" || !isfinite(own) ? gett :
+                         TARGET == "own" ? own : min(gett, own)
+
 # The time limit for the entire sweep, in seconds.
 # This will be used to determine a per-problem time limit.
 const SWEEP_TIME_LIMIT = 24*3600
@@ -1416,11 +1428,12 @@ function main()
         own_target_time = ranked_own_targets[problem]
         println(" - target time: $(prettytime(baseline_performances[problem])) (cuTENSOR with GETT forced; " *
                 "with its own choice of algorithm: $(prettytime(baseline_own_performances[problem])))" *
-                (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : ""))
+                (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : "") *
+                (EXHAUSTIVE ? "" : "; stops when faster than $(prettytime(stop_target(target_time, own_target_time))) (GK_TARGET=$TARGET)"))
         if best_time != Inf
             println(" - best time so far: $(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))")
-            if !EXHAUSTIVE && best_time < target_time
-                println("   fast enough already")
+            if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
+                println("   fast enough already (GK_TARGET=$TARGET)")
                 continue
             end
         end
@@ -2141,9 +2154,9 @@ function main()
                             close(promising_jobs, EOFError())
                             break
                         end
-                        stop_reason = if !EXHAUSTIVE && best_time < target_time
+                        stop_reason = if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
                             finish!(p)
-                            "found a configuration that beats the baseline"
+                            "found a configuration that beats the baseline (GK_TARGET=$TARGET)"
                         elseif (time() - sweep_start) > time_limits[problem]
                             # (not ProgressMeter's default "Aborted before all tasks were
                             # completed" in red: stopping at the time limit is the normal end)
