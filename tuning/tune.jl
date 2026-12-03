@@ -1257,6 +1257,9 @@ function main()
         println("Ranking configurations by cycles: times normalized to the maximum SM clock of $(ref_clock) MHz")
     end
     ranked_targets = Dict()
+    # likewise cuTENSOR with its own choice of algorithm (its heuristics): reported next to the
+    # target, which stays cuTENSOR with GETT forced (NaN where it was not measured)
+    ranked_own_targets = Dict()
     for problem in problems
         bd = get(baseline_data, "$problem", nothing)
         ranked_targets[problem] =
@@ -1265,7 +1268,17 @@ function main()
             else
                 baseline_performances[problem]
             end
+        ranked_own_targets[problem] =
+            if RANK == "cycles" && TARGET_PERF_FILE === "" && bd !== nothing && haskey(bd, "own_clocks")
+                minimum(normalize_time.(bd["own_times"], bd["own_clocks"], ref_clock))
+            else
+                get(baseline_own_performances, problem, NaN)
+            end
     end
+    # "12.3% of forced GETT, 45.6% of cuTENSOR heuristics": a best time against both targets
+    percentages(best, gett, own) =
+        "$(round(100 * gett / best; digits=2))% of forced GETT" *
+        (isfinite(own) ? ", $(round(100 * own / best; digits=2))% of cuTENSOR heuristics" : "")
     # a configuration's time as it is ranked
     ranked_time(config) = normalize_time(config.time, config.sm_clock, ref_clock)
 
@@ -1400,12 +1413,12 @@ function main()
         best_event_config_time = Ref(Inf)
         # (with GK_RANK=cycles, target and best times are normalized to the maximum clock)
         target_time = ranked_targets[problem]
+        own_target_time = ranked_own_targets[problem]
         println(" - target time: $(prettytime(baseline_performances[problem])) (cuTENSOR with GETT forced; " *
                 "with its own choice of algorithm: $(prettytime(baseline_own_performances[problem])))" *
                 (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : ""))
         if best_time != Inf
-            perf_percentage = round(100 * target_time / best_time; digits=2)
-            println(" - best time so far: $(prettytime(best_time)) ($perf_percentage%)")
+            println(" - best time so far: $(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))")
             if !EXHAUSTIVE && best_time < target_time
                 println("   fast enough already")
                 continue
@@ -2001,10 +2014,11 @@ function main()
                             push!(vals, ("", ""))
 
                             # configuration times
-                            push!(vals, ("target time", prettytime(target_time)))
+                            push!(vals, ("target forced GETT time", prettytime(target_time)))
+                            isfinite(own_target_time) &&
+                                push!(vals, ("target cuTENSOR heuristics time", prettytime(own_target_time)))
                             if !isinf(best_time)
-                                perf_percentage = round(100 * target_time / best_time; digits=2)
-                                push!(vals, ("best time", "$(prettytime(best_time)) ($perf_percentage%)"))
+                                push!(vals, ("best time", "$(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))"))
                             end
 
                             push!(vals, ("", ""))
@@ -2172,7 +2186,9 @@ function main()
                     # Print a summary
                     new_count = size(new_configs, 1)
                     perf_percentage = round(100 * target_time / best_time; digits=2)
-                    println(" - final result: $(prettytime(best_time)) / $(prettytime(target_time)) ($perf_percentage%), after processing $(round(100*(new_count)/total_count; digits=2))% ($(new_count)/$(total_count)) additional configurations")
+                    own_note = isfinite(own_target_time) ?
+                        "; $(prettytime(own_target_time)) for cuTENSOR heuristics ($(round(100 * own_target_time / best_time; digits=2))%)" : ""
+                    println(" - final result: $(prettytime(best_time)) / $(prettytime(target_time)) ($perf_percentage%)$own_note, after processing $(round(100*(new_count)/total_count; digits=2))% ($(new_count)/$(total_count)) additional configurations")
                 end)
             end
 
