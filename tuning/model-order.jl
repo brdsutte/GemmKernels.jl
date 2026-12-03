@@ -170,11 +170,14 @@ end
 # do (before: 3.9-4.1 times slower than the fastest).
 const STRIDED_BASE = 0.125
 const STRIDED_CAP = 0.25
-const SECTOR_CACHE = Dict{Any, Float64}()
-const SECTOR_LOCK = ReentrantLock()      # ordered_candidates ranks on several threads
+# A cache per task: ordered_candidates ranks on several threads, and one cache behind a lock
+# made the threads wait for each other so much that ranking TCCG TC14 took over an hour
+# (instead of under a minute on one thread). The cache only saves work, the values are the same.
+sector_cache() = get!(() -> Dict{Any, Float64}(), task_local_storage(), :model_order_sector_cache)::Dict{Any, Float64}
 function sector_efficiency(vec_dims, other_dims, ext, wv, wo; elsize = 2)
     key = (vec_dims, other_dims, Tuple(ext), wv, wo)
-    cached = lock(() -> get(SECTOR_CACHE, key, nothing), SECTOR_LOCK)
+    cache = sector_cache()
+    cached = get(cache, key, nothing)
     cached === nothing || return cached
     value = let
         function offsets(dims, count)
@@ -195,7 +198,7 @@ function sector_efficiency(vec_dims, other_dims, ext, wv, wo; elsize = 2)
         sectors = Set{Int}(((a + b) * elsize) ÷ 32 for a in ov for b in oo)
         wv * wo * elsize / (32 * length(sectors))
     end
-    lock(() -> (SECTOR_CACHE[key] = value), SECTOR_LOCK)
+    cache[key] = value
     value
 end
 strided_efficiency(vec_dims, other_dims, ext, wv, wo) =
@@ -261,6 +264,9 @@ end
 # a candidate while ranking: (estimate, index of its structure and permutation in the work
 # list, index of its layout, index of its swizzle)
 const CompactCandidate = Tuple{Float64, Int32, Int32, Int16}
+
+# GK_MODEL_THREADS=0: rank on one thread even when Julia has several
+const THREADED = get(ENV, "GK_MODEL_THREADS", "1") != "0"
 
 # validity as the tuner's pre-check decides it (tuning/wmma-contraction.jl), for the parts
 # that do not depend on the layout
@@ -467,8 +473,7 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
     # A candidate is kept compactly while ranking, as (estimate, work item, layout, swizzle): a
     # Candidate object per candidate took tens of GB and most of an hour for TCCG TC14 with
     # the PERMUTE dimension (tens of millions of candidates). The order is the same.
-    found = Vector{Vector{CompactCandidate}}(undef, length(work))
-    Threads.@threads :dynamic for i in eachindex(work)
+    function rank_item(i)
         s, pv, padded = work[i]
         q = problems[pv]
         extra = permute_cycles(p, pv, padded, gpu)
@@ -496,7 +501,17 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
                 end
             end
         end
-        found[i] = out
+        out
+    end
+    found = Vector{Vector{CompactCandidate}}(undef, length(work))
+    if THREADED
+        Threads.@threads :dynamic for i in eachindex(work)
+            found[i] = rank_item(i)
+        end
+    else
+        for i in eachindex(work)
+            found[i] = rank_item(i)
+        end
     end
     candidates = reduce(vcat, found; init = CompactCandidate[])
 

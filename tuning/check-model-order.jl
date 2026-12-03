@@ -8,9 +8,13 @@
 #
 # Exits with status 1 if an order differs.
 
-module Old
-include(ARGS[1])
-end
+# the earlier version on one thread (its ranking used one cache behind a lock, which made
+# several threads wait for each other so much that a ranking could take hours; the order does
+# not depend on the threads)
+module Old end
+Base.include_string(Old, replace(read(ARGS[1], String),
+                                 "Threads.@threads :dynamic for i in eachindex(work)" => "for i in eachindex(work)"),
+                    ARGS[1])
 include(joinpath(@__DIR__, "model-order.jl"))
 using .ModelOrder
 using Printf
@@ -47,7 +51,7 @@ same(a, b) = length(a) == length(b) && all(x[1] == y[1] && x[2] == y[2] for (x, 
 ok = true
 cases = [(1, ["none"], [1]), (20, ["none", "A", "B", "AB"], [1]), (28, ["none", "A", "B", "AB"], [1]),
          (14, ["none"], [1, 2]), (13, ["none", "AB"], [1])]
-println("Threads: $(Threads.nthreads())")
+println("Threads: $(Threads.nthreads())"); flush(stdout)
 for (n, permute, split_k) in cases
     old, t_old, b_old = rank_with(Old.ModelOrder, n, permute, split_k)
     new, t_new, b_new = rank_with(ModelOrder, n, permute, split_k)
@@ -60,6 +64,7 @@ for (n, permute, split_k) in cases
         i = findfirst(i -> old[i] != new[i], 1:min(length(old), length(new)))
         println("   first difference at $i: old $(get(old, something(i, 1), nothing))\n   new $(get(new, something(i, 1), nothing))")
     end
+    flush(stdout)
 end
 
 # the current version on TC14 as the tuner ranks it (split-K 1-16, PERMUTE, the sliced kernels)
