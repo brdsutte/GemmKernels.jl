@@ -162,7 +162,8 @@ mutable struct ContractionPlan
         splitK=1,
         indexing=:default,
         edge=:pad,
-        permute::Symbol=(algo == ALGO_TGETT ? :AB : :none)
+        permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
+        alphaPlacement::Symbol=ALPHA_PLACEMENT[]
     )
         desc = ContractionDescriptor(
             descA, modeA,
@@ -174,7 +175,7 @@ mutable struct ContractionPlan
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
-                               permute)
+                               permute, alphaPlacement)
     end
 end
 
