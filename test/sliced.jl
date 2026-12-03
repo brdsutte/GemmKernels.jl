@@ -30,7 +30,7 @@ function run_sliced_gemm(; kernel, BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = 32, W
     return Array(d), 2 .* reference .+ 1
 end
 
-@testset "Sliced single-stage kernel" begin
+@testset "Sliced kernels" begin
     @testcase "construction" begin
         @test Kernel.matmul_singlestage_sliced(4) isa Kernel.MatmulSinglestageSliced{4}
         @test_throws ArgumentError Kernel.matmul_singlestage_sliced(3)
@@ -107,6 +107,67 @@ end
                         is_A_col_major = a_col, is_B_col_major = b_col, is_D_col_major = d_col,
                         PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity, EDGE = edge)
             @test run_contraction(problem, params)
+        end
+
+        # The other kernels, sliced (Kernel.matmul_sliced): the same results as unsliced
+        sliced_bases = Any[Kernel.matmul_pipelined, Kernel.matmul_pipelined_ng]
+        if capability(device()) >= v"8.0"
+            push!(sliced_bases, Kernel.matmul_pipelined_async(3), Kernel.matmul_pipelined_async(2; double_buffer = true))
+        end
+        @testcase "GEMM: $base sliced in $slices, the same result as unsliced" for base in sliced_bases, slices in [2, 4]
+            sliced, expected = run_sliced_gemm(; kernel = Kernel.matmul_sliced(base, slices))
+            plain, _ = run_sliced_gemm(; kernel = base)
+            @test sliced == plain
+            @test isapprox(sliced, expected; rtol = sqrt(eps(Float16)))
+        end
+
+        @testcase "a 256 x 128 tile with $base, sliced in 4" for base in sliced_bases
+            result, expected = run_sliced_gemm(; kernel = Kernel.matmul_sliced(base, 4), BLOCK_M = 256,
+                                                 BLOCK_N = 128, WARPS_M = 4, WARPS_N = 2, M = 768, N = 512)
+            @test isapprox(result, expected; rtol = sqrt(eps(Float16)))
+        end
+
+        @testcase "matmul_sliced: construction and rejections" begin
+            @test Kernel.matmul_sliced(Kernel.matmul_singlestage, 4) isa Kernel.MatmulSinglestageSliced{4}
+            @test Kernel.matmul_sliced(Kernel.matmul_pipelined, 2) isa Kernel.MatmulSliced
+            @test Kernel.base_kernel(Kernel.matmul_sliced(Kernel.matmul_pipelined_ng, 2)) === Kernel.matmul_pipelined_ng
+            @test_throws ArgumentError Kernel.matmul_sliced(Kernel.matmul_pipelined, 3)
+            problem = WMMAMatrixMultiplication(; M = 512, N = 256, K = 160, AB_type = Float16, CD_type = Float32,
+                                                 transpose_a = false, transpose_b = false, zero_c = false)
+            a, b, c, d = allocate_data(problem)
+            (; config) = prepare(problem; BLOCK_M = 128, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                                          OP_M = 16, OP_N = 16, OP_K = 16, zero_c = false,
+                                          kernel = Kernel.matmul_pipelined)
+            kernel = Kernel.matmul_sliced(Kernel.matmul_pipelined, 2)
+            @test_throws GemmKernels.ConfigError GemmKernels.plan_matmul(config, a, b, c, d;
+                                                                         kernel = Kernel.matmul_sliced(Kernel.matmul_pipelined, 8))
+            @test_throws GemmKernels.ConfigError GemmKernels.plan_matmul(config, a, b, c, d; kernel,
+                                                                         epilogue = Epilogue.Bias(CU_NULL))
+            @test GemmKernels.plan_matmul(config, a, b, c, d; kernel) isa GemmKernels.MatmulPlan
+        end
+
+        # contractions with the sliced kernels and both paddings of the shared tiles of A and B
+        # (Tensors.SHARED_PADDING: :auto leaves columns of 32 or 64 bytes unpadded)
+        contraction_kernels = Any[(Kernel.matmul_singlestage_sliced(2), 16), (Kernel.matmul_sliced(Kernel.matmul_pipelined, 2), 32),
+                                  (Kernel.matmul_sliced(Kernel.matmul_pipelined_ng, 4), 32)]
+        capability(device()) >= v"8.0" &&
+            push!(contraction_kernels, (Kernel.matmul_sliced(Kernel.matmul_pipelined_async(3), 4), 32))
+        @testcase "contraction $name, $kernel, BLOCK_K $bk, $padding padding, $edge" for (name, extents, PERM_M, PERM_N, PERM_K, a_col, b_col) in
+                    [("1.2-1.3-3.2", [200, 136, 128], [1], [2], [3], true, true),
+                     ("1.2.3.4-1.5.2.6-4.6.3.5", [24, 24, 24, 24, 16, 16], [1, 2], [4, 3], [6, 5], true, false)],
+                (kernel, bk) in contraction_kernels, padding in [:default, :auto], edge in ["pad", "partial"]
+            problem = WMMATensorContraction(; name, extents, data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            params = (; BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = bk, WARPS_M = 4, WARPS_N = 2,
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel,
+                        is_A_col_major = a_col, is_B_col_major = b_col, is_D_col_major = true,
+                        PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity, EDGE = edge)
+            GemmKernels.Tensors.SHARED_PADDING[] = padding
+            try
+                @test run_contraction(problem, params)
+            finally
+                GemmKernels.Tensors.SHARED_PADDING[] = :default
+            end
         end
     end
 end

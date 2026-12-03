@@ -81,19 +81,31 @@ end
 const TUNE_ASYNC = get(ENV, "GEMMKERNELS_TUNE_ASYNC", "1") != "0" &&
                    CUDA.functional() && CUDA.capability(device()) >= v"8.0"
 const TUNE_ASYNC_DB = TUNE_ASYNC && get(ENV, "GEMMKERNELS_TUNE_ASYNC_DB", "1") != "0"
-# singlestage_sliced_<n> (Kernel.matmul_singlestage_sliced): singlestage with C and D passed
-# through shared memory in n slices, which allows larger tiles and more blocks per SM (cuBLAS's
-# GEMMs for TCCG TC12 and TC20 use 256 x 128 tiles on the RTX 2080 Ti, which need 128 KiB of
-# shared memory for D otherwise). GEMMKERNELS_TUNE_SLICED=0 leaves them out.
-const TUNE_SLICED = get(ENV, "GEMMKERNELS_TUNE_SLICED", "1") != "0"
-const KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
-                            TUNE_SLICED ? ["singlestage_sliced_2", "singlestage_sliced_4"] : String[],
-                            TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
-                            TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
+# <kernel>_sliced_<n> (Kernel.matmul_sliced, Kernel.matmul_singlestage_sliced): a kernel with C
+# and D passed through shared memory in n slices, which allows larger tiles and more blocks per
+# SM (cuBLAS's GEMMs for TCCG TC12 and TC20 use 256 x 128 tiles on the RTX 2080 Ti, which need
+# 128 KiB of shared memory for D otherwise). The single-stage kernel's won TC12 and TC20 on
+# both GPUs in the first sweep with them (3 December 2026: 128 x 128 tiles, which did not fit
+# before on the RTX 2080 Ti); every kernel has them since. GEMMKERNELS_TUNE_SLICED=0 leaves
+# them out, GEMMKERNELS_TUNE_SLICED=singlestage only has the single-stage kernel's.
+const TUNE_SLICED = get(ENV, "GEMMKERNELS_TUNE_SLICED", "1")
+TUNE_SLICED in ("0", "1", "singlestage") ||
+    error("GEMMKERNELS_TUNE_SLICED must be 0, 1 or singlestage, not $TUNE_SLICED")
+const BASE_KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
+                                 TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
+                                 TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
+const KERNEL_STRINGS = vcat(BASE_KERNEL_STRINGS,
+                            [k * "_sliced_$n" for k in (TUNE_SLICED == "1" ? BASE_KERNEL_STRINGS :
+                                                        TUNE_SLICED == "singlestage" ? ["singlestage"] : String[])
+                                              for n in (2, 4)])
+
+# The slices of a kernel string (1 if not sliced), and the kernel it slices
+kernel_slices(str) = occursin("_sliced_", str) ? parse(Int, last(split(str, '_'))) : 1
+kernel_base(str) = occursin("_sliced_", str) ? str[1:prevind(str, first(findlast("_sliced_", str)))] : str
 
 # The number of stages of an async kernel string (pipelined_async_<n> or
-# pipelined_async_db_<n>), and whether it double-buffers the fragments
-async_stages(str) = parse(Int, last(split(str, '_')))
+# pipelined_async_db_<n>, possibly sliced), and whether it double-buffers the fragments
+async_stages(str) = parse(Int, last(split(kernel_base(str), '_')))
 async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 
 # Split-K (several thread blocks per output tile, each computing part of K) only helps when
@@ -396,7 +408,7 @@ function precheck_config(config; max_shmem)
     warp_m, warp_n = BLOCK_M ÷ WARPS_M, BLOCK_N ÷ WARPS_N
     (warp_m == 0 || warp_n == 0 || warp_m % OP_M != 0 || warp_n % OP_N != 0) && return rejected
     # plan_matmul: the pipelined kernel needs at least two stages
-    (kernel_str == "pipelined" && BLOCK_K < 2 * OP_K) && return rejected
+    (kernel_base(kernel_str) == "pipelined" && BLOCK_K < 2 * OP_K) && return rejected
     # createGETTContractionPlan: known edge handling. The tensors are padded as `prepare` pads
     # them: with partial edge tiles only K is (setUpGETTKernel also requires M and N to be
     # multiples of the copy tiles, which is left to the worker: in the TCCG suite they are)
@@ -404,10 +416,10 @@ function precheck_config(config; max_shmem)
     # ContractionPlan: known operands to permute (ALGO_TGETT)
     PERMUTE in ("none", "A", "B", "AB") || return rejected
     multiples = Configs.padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE)
-    # check_kernel: the sliced kernel needs every fragment in one slice (block_shape.N / slices
+    # check_kernel: the sliced kernels need every fragment in one slice (block_shape.N / slices
     # a multiple of the operator's N, and so of the copy tiles of D, at most 8 wide); no split-K
-    if startswith(kernel_str, "singlestage_sliced_")
-        slices = parse(Int, last(split(kernel_str, '_')))
+    slices = kernel_slices(kernel_str)
+    if slices > 1
         (BLOCK_N % slices != 0 || (BLOCK_N ÷ slices) % OP_N != 0 || SPLIT_K != 1) && return rejected
     end
     # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
@@ -437,14 +449,14 @@ function precheck_config(config; max_shmem)
     # B, as the tensor is column- or row-major); without the layout, a lower bound. (With the
     # padding, this caught all 3,700 configurations rejected for their shared memory on a
     # compilation worker in the 28 November sweep, and none of the 42,140 that compiled.)
-    stages = kernel_str == "pipelined_ng" ? 2 :
-             startswith(kernel_str, "pipelined_async_") ? async_stages(kernel_str) : 1
+    base = kernel_base(kernel_str)
+    stages = base == "pipelined_ng" ? 2 :
+             startswith(base, "pipelined_async_") ? async_stages(base) : 1
     pad_a, pad_b = 0, 0
     if hasproperty(config, :is_A_col_major) && hasproperty(config, :is_B_col_major)
         pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
         pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
     end
-    slices = startswith(kernel_str, "singlestage_sliced_") ? parse(Int, last(split(kernel_str, '_'))) : 1
     shmem = max(4 * BLOCK_M * BLOCK_N ÷ slices,
                 stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
     shmem > max_shmem && return rejected
@@ -540,10 +552,10 @@ function create_params(row)
 end
 
 function kernel_string_to_function(str)
-    if str == "singlestage"
+    if occursin("_sliced_", str)
+        return Kernel.matmul_sliced(kernel_string_to_function(kernel_base(str)), kernel_slices(str))
+    elseif str == "singlestage"
         return Kernel.matmul_singlestage
-    elseif startswith(str, "singlestage_sliced_")
-        return Kernel.matmul_singlestage_sliced(parse(Int, last(split(str, '_'))))
     elseif str == "pipelined"
         return Kernel.matmul_pipelined
     elseif str == "pipelined_ng"

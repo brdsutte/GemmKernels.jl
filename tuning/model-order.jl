@@ -232,22 +232,22 @@ adjacent(num, d1, d2, col_major) = col_major ? (min(num, d1), num ÷ min(num, d1
 # ------------------------------------------------------------------------------------------
 # Kernels
 
-kernel_stages(k) = k == "pipelined_ng" ? 2 :
-                   startswith(k, "pipelined_async_") ? parse(Int, last(split(k, '_'))) : 1
-is_async(k) = startswith(k, "pipelined_async_")
-double_buffered(k) = k in ("pipelined", "pipelined_ng") || startswith(k, "pipelined_async_db_")
-# singlestage_sliced_<n>: the single-stage kernel with C and D passed through shared memory in
-# n slices (Kernel.matmul_singlestage_sliced): its main loop is singlestage's, its C and D tiles
-# in shared memory are n times smaller
-is_sliced(k) = startswith(k, "singlestage_sliced_")
+# <kernel>_sliced_<n> (Kernel.matmul_singlestage_sliced, Kernel.matmul_sliced): the kernel with C
+# and D passed through shared memory in n slices: its main loop is the base kernel's, its C and
+# D tiles in shared memory are n times smaller
+is_sliced(k) = occursin("_sliced_", k)
 slices(k) = is_sliced(k) ? parse(Int, last(split(k, '_'))) : 1
-base_kernel(k) = is_sliced(k) ? "singlestage" : k
+base_kernel(k) = is_sliced(k) ? k[1:prevind(k, first(findlast("_sliced_", k)))] : k
+kernel_stages(k) = (b = base_kernel(k); b == "pipelined_ng" ? 2 :
+                    startswith(b, "pipelined_async_") ? parse(Int, last(split(b, '_'))) : 1)
+is_async(k) = startswith(k, "pipelined_async_")
+double_buffered(k) = (b = base_kernel(k); b in ("pipelined", "pipelined_ng") || startswith(b, "pipelined_async_db_"))
 overlaps(k) = base_kernel(k) != "singlestage"
 needed_warps(k) = base_kernel(k) == "singlestage" ? 16 : startswith(k, "pipelined_async_db_") ? 4 : 8
 # how many K-tiles ahead a kernel loads (to hide the latency of global memory), and its
 # barriers per K-tile
 prefetch_depth(k) = base_kernel(k) == "singlestage" ? 1 : is_async(k) ? kernel_stages(k) - 1 : 2
-barriers(k) = base_kernel(k) == "singlestage" ? 2 : k == "pipelined" ? 3 : k == "pipelined_ng" ? 2 : 1
+barriers(k) = (b = base_kernel(k); b == "singlestage" ? 2 : b == "pipelined" ? 3 : b == "pipelined_ng" ? 2 : 1)
 const GLOBAL_LATENCY = 600.0    # cycles, an L2 hit
 const BARRIER_CYCLES = 40.0
 
@@ -298,7 +298,7 @@ function structure_valid(s::Structure, p::Problem, gpu::GPUInfo, padded)
     (s.BM * s.BK < 32 * warps || s.BK * s.BN < 32 * warps || s.BM * s.BN < 32 * warps) && return false
     wm, wn = s.BM ÷ s.WM, s.BN ÷ s.WN
     (wm == 0 || wn == 0 || wm % s.OPM != 0 || wn % s.OPN != 0) && return false
-    (s.kernel == "pipelined" && s.BK < 2 * s.OPK) && return false
+    (base_kernel(s.kernel) == "pipelined" && s.BK < 2 * s.OPK) && return false
     (is_async(s.kernel) && !gpu.async) && return false
     if is_sliced(s.kernel)
         # every fragment must lie in one slice; no split-K
@@ -332,7 +332,7 @@ function registers(s::Structure)
     acc = wm * wn ÷ 32
     frags = (wm * s.OPK + wn * s.OPK) ÷ 64
     double_buffered(s.kernel) && (frags *= 2)
-    staging = s.kernel in ("pipelined", "pipelined_ng") ? (s.BM * s.BK + s.BK * s.BN) ÷ (2 * 32 * warps) : 0
+    staging = base_kernel(s.kernel) in ("pipelined", "pipelined_ng") ? (s.BM * s.BK + s.BK * s.BN) ÷ (2 * 32 * warps) : 0
     r = acc + frags + staging + 40
     8 * cld(r, 8)
 end

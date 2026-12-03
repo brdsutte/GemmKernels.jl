@@ -41,8 +41,15 @@ is_identity_transform(_) = false
 # Throws a ConfigError if `kernel` cannot be used with this configuration.
 check_kernel(@nospecialize(conf::Config), kernel, cap, transforms) = nothing
 
-function check_kernel(@nospecialize(conf::Config), kernel::Kernel.MatmulSinglestageSliced, cap, transforms)
-    slices = Kernel.slice_count(kernel)
+function check_kernel(@nospecialize(conf::Config), kernel::Kernel.MatmulSliced, cap, transforms)
+    check_slices(conf, Kernel.slice_count(kernel))
+    check_kernel(conf, Kernel.base_kernel(kernel), cap, transforms)
+end
+
+check_kernel(@nospecialize(conf::Config), kernel::Kernel.MatmulSinglestageSliced, cap, transforms) =
+    check_slices(conf, Kernel.slice_count(kernel))
+
+function check_slices(@nospecialize(conf::Config), slices)
     conf.block_shape.N % slices == 0 ||
         throw(ConfigError("block_shape.N ($(conf.block_shape.N)) must be a multiple of the number of slices ($slices)"))
     W = conf.block_shape.N ÷ slices
@@ -82,9 +89,9 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     threads = conf.warps_per_block * 32
     blocks = CTASwizzle.number_of_blocks(conf.cta_swizzle, conf.block_shape, conf.matmul_shape)
 
-    # The sliced kernel copies D itself (in slices), so only with the default epilogue
-    kernel isa Kernel.MatmulSinglestageSliced && !(epilogue isa Epilogue.Default) &&
-        throw(ConfigError("matmul_singlestage_sliced only supports the default epilogue, not $(typeof(epilogue))"))
+    # The sliced kernels copy D themselves (in slices), so only with the default epilogue
+    (kernel isa Kernel.MatmulSinglestageSliced || kernel isa Kernel.MatmulSliced) && !(epilogue isa Epilogue.Default) &&
+        throw(ConfigError("The sliced kernels only support the default epilogue, not $(typeof(epilogue))"))
 
     # Split-K: split_k thread blocks per output tile (blockIdx().z), each computing part of
     # the K dimension, reduced by the split-K epilogue (see Epilogue.SplitK).
@@ -109,7 +116,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     end
 
     # Check that there are at least two stages for pipelined kernels.
-    if kernel == Kernel.matmul_pipelined
+    if Kernel.base_kernel(kernel) == Kernel.matmul_pipelined
         conf.block_shape.K ≥ 2 * conf.compute_op_shape.K || throw(ConfigError("Need at least two stages to use a pipelined kernel, i.e. BLOCK_K ≥ 2 * OPERATOR_K"))
     end
 
