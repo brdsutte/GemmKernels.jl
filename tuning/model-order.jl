@@ -513,7 +513,11 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
             found[i] = rank_item(i)
         end
     end
-    candidates = reduce(vcat, found; init = CompactCandidate[])
+    # (not reduce(vcat, found; init): with init, that concatenates one vector at a time,
+    # which for over a million work items copies for hours)
+    candidates = CompactCandidate[]
+    sizehint!(candidates, sum(length, found; init = 0))
+    foreach(f -> append!(candidates, f), found)
 
     candidate(x) = (w = work[x[2]]; Candidate(w[1], layouts[x[3]]..., swizzles[x[4]], w[2]))
     ordered = [(x[1], to_config(p, candidate(x)))

@@ -8,12 +8,13 @@
 #
 # Exits with status 1 if an order differs.
 
-# the earlier version on one thread (its ranking used one cache behind a lock, which made
-# several threads wait for each other so much that a ranking could take hours; the order does
-# not depend on the threads)
+# the earlier version on one thread, and with its candidates concatenated in linear time
+# (its reduce(vcat, found; init) took hours for TC14; neither changes the order)
 module Old end
 Base.include_string(Old, replace(read(ARGS[1], String),
-                                 "Threads.@threads :dynamic for i in eachindex(work)" => "for i in eachindex(work)"),
+                                 "Threads.@threads :dynamic for i in eachindex(work)" => "for i in eachindex(work)",
+                                 "candidates = reduce(vcat, found; init = Tuple{Float64, Candidate}[])" =>
+                                     "candidates = foldl(append!, found; init = Tuple{Float64, Candidate}[])"),
                     ARGS[1])
 include(joinpath(@__DIR__, "model-order.jl"))
 using .ModelOrder
