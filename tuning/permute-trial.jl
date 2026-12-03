@@ -71,7 +71,7 @@ MODE == "times" && @eval function times(path, out)
         minimum(CUDA.@elapsed(f()) for _ in 1:runs)
     end
     io = open(out, "w")
-    println(io, "variant,source,name,permuted,operand,elements,permutedims_us,copy_us,permute_tensor_us")
+    println(io, "variant,source,name,permuted,operand,elements,permutedims_us,copy_us,permute_tensor_us,permute_pairs_us")
     for (i, v) in enumerate(JSON.parsefile(path))
         ext = v["extents"]
         for op in ("A", "B")
@@ -93,9 +93,19 @@ MODE == "times" && @eval function times(path, out)
             else
                 NaN
             end
+            # with two elements per thread, where this version has that and it applies
+            t_pairs = if isdefined(GemmKernels.Tensors, :choose_permute_variant!) &&
+                         GemmKernels.Tensors.permute_tensor!(dst, src, perm; pairs = true, dry = true)
+                fill!(dst, 0)
+                t = best_time(() -> GemmKernels.Tensors.permute_tensor!(dst, src, perm; pairs = true))
+                @assert Array(dst) == permutedims(Array(src), perm)
+                t
+            else
+                NaN
+            end
             line = join(Any[i, v["source"], v["name"], v["permuted"], op, length(src),
                             round(1e6 * t_perm; digits = 1), round(1e6 * t_copy; digits = 1),
-                            round(1e6 * t_ours; digits = 1)], ",")
+                            round(1e6 * t_ours; digits = 1), round(1e6 * t_pairs; digits = 1)], ",")
             println(io, line); println(line)
             CUDA.unsafe_free!.((src, dst, flat))
         end

@@ -42,6 +42,42 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             view_src = reshape(view(buffer, 1:prod(size)), size)
             Tensors.permute_tensor!(dst, view_src, perm)
             @test Array(dst) == permutedims(Array(view_src), perm)
+            # two elements per thread (permute_tiled_pairs_kernel), where that applies
+            fill!(dst, 0)
+            Tensors.permute_tensor!(dst, src, perm; pairs = true)
+            @test Array(dst) == permutedims(Array(src), perm)
+        end
+
+        @testcase "permute_tensor! with two elements per thread" begin
+            # applies: 2-byte elements, even extents of both stride-1 modes, aligned
+            for (size, perm) in [((72, 72, 72, 72), (2, 4, 1, 3)), ((72, 72, 72, 72), (3, 1, 4, 2)),
+                                 ((312, 64, 40), (2, 1, 3)), ((6, 5, 4, 3, 2), (5, 4, 3, 2, 1))]
+                src = CUDA.rand(Float16, size)
+                dst = CuArray{Float16}(undef, ntuple(i -> size[perm[i]], length(perm)))
+                @test Tensors.permute_tensor!(dst, src, perm; pairs = true, dry = true)
+                Tensors.permute_tensor!(dst, src, perm; pairs = true)
+                @test Array(dst) == permutedims(Array(src), perm)
+            end
+            # does not apply: odd extents, 4-byte elements, a misaligned view, rows
+            @test !Tensors.permute_tensor!(CuArray{Float16}(undef, 7, 5), CUDA.rand(Float16, 5, 7), (2, 1); pairs = true, dry = true)
+            @test !Tensors.permute_tensor!(CuArray{Float32}(undef, 8, 6), CUDA.rand(Float32, 6, 8), (2, 1); pairs = true, dry = true)
+            buffer = CUDA.rand(Float16, 6 * 8 + 1)
+            odd = reshape(view(buffer, 2:6 * 8 + 1), 6, 8)
+            dst = CuArray{Float16}(undef, 8, 6)
+            @test !Tensors.permute_tensor!(dst, odd, (2, 1); pairs = true, dry = true)
+            Tensors.permute_tensor!(dst, odd, (2, 1); pairs = true)
+            @test Array(dst) == permutedims(Array(odd), (2, 1))
+            @test !Tensors.permute_tensor!(CuArray{Float16}(undef, 8, 2, 6), CUDA.rand(Float16, 8, 6, 2), (1, 3, 2); pairs = true, dry = true)
+            # the choice: kept per element type and permutation, and used by default
+            src = CUDA.rand(Float16, 72, 72, 72, 72)
+            dst = similar(src)
+            one, two = Tensors.choose_permute_variant!(dst, src, (2, 4, 1, 3))
+            @test one > 0 && two > 0
+            @test Tensors.PERMUTE_PAIRS[(Float16, (2, 4, 1, 3))] == (two < one)
+            fill!(dst, 0)
+            Tensors.permute_tensor!(dst, src, (2, 4, 1, 3))
+            @test Array(dst) == permutedims(Array(src), (2, 4, 1, 3))
+            delete!(Tensors.PERMUTE_PAIRS, (Float16, (2, 4, 1, 3)))
         end
 
         @testcase "permute_tensor! $T $(size) $perm" for T in (Float32, Float64),
