@@ -257,7 +257,7 @@ let modes = ([1, 2, 3], [2, 4, 1], [4, 3]), extents = [128, 64, 256, 64]
     sliced = [("singlestage_sliced_4", c -> Kernel.matmul_singlestage_sliced(4; copies = c)),
               ("pipelined_sliced_2", c -> Kernel.matmul_sliced(Kernel.matmul_pipelined, 2; copies = c)),
               ("async_3_sliced_4", c -> Kernel.matmul_sliced(Kernel.matmul_pipelined_async(3), 4; copies = c))]
-    for (kname, make) in sliced, copies in (:slice, :block), d_col in (true, false)
+    for (kname, make) in sliced, copies in (:block, :slice, :interleaved), d_col in (true, false)
         QUICK && kname == "pipelined_sliced_2" && continue
         check("TC abc-bda-dc, $kname, copies over the $copies, D col-major $d_col") do
             Tensors.OVERRIDE_do_override = true

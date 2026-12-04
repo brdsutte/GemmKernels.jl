@@ -173,11 +173,11 @@ fuse_variants(tc, base) = Any[v("best"), v("best, modes fused"; FUSE = true),
                               v("best (again)"), v("best, modes fused (again)"; FUSE = true)]
 
 # set = copies (4 December 2026): a sweep's best configuration per TC with the sliced kernels'
-# copies of C and D over the whole block tile (skipping the tiles outside the slice, as before)
-# and over the slice only (Kernel.SLICE_COPIES), twice each, alternating
-copies_variants(tc, base) = Any[v("best, block copies"; COPIES = "block"), v("best, slice copies"; COPIES = "slice"),
-                                v("best, block copies (again)"; COPIES = "block"),
-                                v("best, slice copies (again)"; COPIES = "slice")]
+# schemes of passing C and D through shared memory (Kernel.SLICE_COPIES: GK_COPIES, default
+# block,slice), twice each, alternating
+copies_variants(tc, base) = Any[[v("best, $c copies"; COPIES = c) for c in COPY_SCHEMES];
+                                [v("best, $c copies (again)"; COPIES = c) for c in COPY_SCHEMES]]
+const COPY_SCHEMES = String.(split(get(ENV, "GK_COPIES", "block,slice"), ','))
 
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
