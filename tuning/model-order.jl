@@ -241,7 +241,11 @@ is_sliced(k) = occursin("_sliced_", k)
 # the number after a string's last `sep`
 last_number(str, sep) = parse(Int, SubString(str, nextind(str, findlast(sep, str))))
 slices(k) = is_sliced(k) ? last_number(k, '_') : 1
-base_kernel(k) = is_sliced(k) ? SubString(k, 1, prevind(k, first(findlast("_sliced_", k)))) : k
+# <kernel>_direct (Kernel.matmul_direct): the kernel with C and D straight between the registers
+# and global memory (mma.sync only). The model has no term for it: estimated as its base kernel.
+is_direct(k) = endswith(k, "_direct")
+base_kernel(k) = is_direct(k) ? base_kernel(SubString(k, 1, lastindex(k) - length("_direct"))) :
+                 is_sliced(k) ? SubString(k, 1, prevind(k, first(findlast("_sliced_", k)))) : k
 kernel_stages(k) = (b = base_kernel(k); b == "pipelined_ng" ? 2 :
                     startswith(b, "pipelined_async_") ? last_number(b, '_') : 1)
 is_async(k) = startswith(k, "pipelined_async_")
