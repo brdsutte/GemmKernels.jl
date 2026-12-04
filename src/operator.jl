@@ -263,28 +263,43 @@ for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMaj
     end
 end
 
-# convert_index_func: as for WMMAOp
-for (layout_type, mma_layout_type, convert_index_func) in [
-                                        (Layout.ColMajor, MMA.ColMajor, identity),
-                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity),
-                                        (Layout.RowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
-                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+# convert_index_func: as for WMMAOp; align: the alignment (bytes) of the layout's columns (rows,
+# if row-major), which the UnsafeAligned layouts guarantee to be 16 bytes, for C and D (MMA.load_c
+# and store_d then access pairs of elements with one instruction)
+for (layout_type, mma_layout_type, convert_index_func, align) in [
+                                        (Layout.ColMajor, MMA.ColMajor, identity, 0),
+                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity, 16),
+                                        (Layout.RowMajor, MMA.RowMajor, x -> reverse(Tuple(x)), 0),
+                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x)), 16),
                                        ]
     for (f, T) in ((:load_a, :CT), (:load_b, :CT), (:load_c, :AT))
         @eval @inline function $f(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{$layout_type{$T}}, workspace, tile::Tile) where {M, N, K, CT, AT}
             linear_base = linearise($convert_index_func(tile.base), size(workspace))
             linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
             ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof($T)
-            return MMA.$f(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT})
+            return $(f === :load_c ?
+                :(MMA.load_c(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT}, Val(max($align, sizeof(AT))))) :
+                :(MMA.$f(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT})))
         end
     end
     @eval @inline function store_d(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{$layout_type{AT}}, workspace, frag, tile::Tile) where {M, N, K, CT, AT}
         linear_base = linearise($convert_index_func(tile.base), size(workspace))
         linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
         ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof(AT)
-        MMA.store_d(ptr, frag, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT})
+        MMA.store_d(ptr, frag, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT}, Val(max($align, sizeof(AT))))
     end
 end
+
+# The padding (in elements) that the operator's accesses to C and D in shared memory want: none
+# for WMMA (the kernels' default, unpadded). MMAOp's threads each access (g, 2t), (g, 2t + 1),
+# (g + 8, 2t) and (g + 8, 2t + 1) (g = lane ÷ 4, t = lane % 4). Unpadded, with a leading dimension
+# that is a multiple of 32 four-byte banks, that gives 4-way bank conflicts (p20: twice WMMA's
+# store conflicts). Column-major (four 4-byte accesses): 16 bytes of padding put t's columns 8
+# banks apart. Row-major (two 8-byte accesses, a half-warp per access): 32 bytes put rows g to
+# g + 3 of a half-warp 8 banks apart.
+shared_cd_padding(op, col_major::Bool) = 0
+shared_cd_padding(::Type{MMAOp{M, N, K, CT, AT}}, col_major::Bool) where {M, N, K, CT, AT} =
+    (col_major ? 16 : 32) ÷ sizeof(AT)
 
 @inline load_c(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{Layout.Zero{AT}}, workspace, tile::Tile) where {M, N, K, CT, AT} =
     MMA.fill_c(zero(AT), MMA.Config{M, N, K, AT})

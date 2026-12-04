@@ -325,6 +325,11 @@ function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WA
     ab_type = gemm.a_type
     @assert gemm.c_type == gemm.d_type
     cd_type = gemm.c_type
+    operator = operator_type(OPERATOR, OP_M, OP_N, OP_K, ab_type, cd_type)
+    # C and D in shared memory, padded as the operator's accesses want (none for WMMA)
+    cd_padding = Operator.shared_cd_padding(operator, true)
+    shared_cd = cd_padding == 0 ? Layout.UnsafeAlignedColMajor{gemm.d_type} :
+                                  Layout.Padded{Layout.UnsafeAlignedColMajor{gemm.d_type}, cd_padding}
 
     config = GemmKernels.get_config(
         gemm_shape = gemm.shape,
@@ -340,10 +345,10 @@ function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WA
 
         shared_a_layout = Layout.Padded{gemm.transpose_a ? Layout.UnsafeAlignedRowMajor{gemm.a_type} : Layout.UnsafeAlignedColMajor{gemm.a_type}, 16 ÷ sizeof(gemm.a_type)},
         shared_b_layout = Layout.Padded{gemm.transpose_b ? Layout.UnsafeAlignedRowMajor{gemm.b_type} : Layout.UnsafeAlignedColMajor{gemm.b_type}, 16 ÷ sizeof(gemm.b_type)},
-        shared_c_layout = zero_c ? Layout.Zero{gemm.c_type} : Layout.UnsafeAlignedColMajor{gemm.c_type},
-        shared_d_layout = Layout.UnsafeAlignedColMajor{gemm.d_type},
+        shared_c_layout = zero_c ? Layout.Zero{gemm.c_type} : shared_cd,
+        shared_d_layout = shared_cd,
 
-        operator = operator_type(OPERATOR, OP_M, OP_N, OP_K, ab_type, cd_type),
+        operator = operator,
 
         is_a_col_major = !gemm.transpose_a,
         is_b_col_major = !gemm.transpose_b,

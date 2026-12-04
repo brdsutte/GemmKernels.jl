@@ -137,10 +137,15 @@ end
 # Loads, stores, MMAs
 # --------------------
 
-@inline lane() = Int((threadIdx().x - 1) % 32)
+# The lane (0-31) and the offsets from it in 32-bit unsigned arithmetic: shifts and masks, no
+# signed division (p20: Int arithmetic on threadIdx added sign extensions and 64-bit multiplies).
+@inline lane() = (CUDA.laneid() - Int32(1)) % UInt32
 # the address of element (row, col) (0-based) of a matrix at `addr` with leading dimension `stride`
-@inline element(addr::LLVMPtr{T}, stride, row, col, ::Type{ColMajor}) where {T} = addr + (row + col * stride) * sizeof(T)
-@inline element(addr::LLVMPtr{T}, stride, row, col, ::Type{RowMajor}) where {T} = addr + (row * stride + col) * sizeof(T)
+# (shared memory: the offset fits in 32 bits)
+@inline element(addr::LLVMPtr{T}, stride, row, col, ::Type{ColMajor}) where {T} =
+    addr + (row % UInt32 + (col % UInt32) * (stride % UInt32)) * UInt32(sizeof(T))
+@inline element(addr::LLVMPtr{T}, stride, row, col, ::Type{RowMajor}) where {T} =
+    addr + ((row % UInt32) * (stride % UInt32) + col % UInt32) * UInt32(sizeof(T))
 
 """
     MMA.load_a(addr, stride, layout, config)
@@ -149,11 +154,11 @@ Load the warp's 16 × 16 A fragment at shared-memory address `addr` (`ldmatrix .
 a column-major A, whose rows of 8 elements run along M).
 """
 @inline function load_a(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
-    q, r = lane() ÷ 8, lane() % 8      # the 8 x 8 matrix whose row (8 contiguous elements) this lane addresses
+    q, r = lane() >> 3, lane() & 0x7   # the 8 x 8 matrix whose row (8 contiguous elements) this lane addresses
     x = if L === ColMajor
-        ldmatrix_x4_trans(element(addr, stride, 8 * (q % 2), 8 * (q ÷ 2) + r, L))
+        ldmatrix_x4_trans(element(addr, stride, (q & 0x1) << 3, ((q >> 1) << 3) + r, L))
     else
-        ldmatrix_x4(element(addr, stride, 8 * (q % 2) + r, 8 * (q ÷ 2), L))
+        ldmatrix_x4(element(addr, stride, ((q & 0x1) << 3) + r, (q >> 1) << 3, L))
     end
     return Fragment{MatrixA, Half2, 4}(unpack(x))
 end
@@ -165,30 +170,52 @@ Load the warp's 16 × 8 B fragment at shared-memory address `addr` (`ldmatrix .x
 a row-major B, whose rows of 8 elements run along N).
 """
 @inline function load_b(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
-    q, r = (lane() % 16) ÷ 8, lane() % 8   # .x2: lanes 0-15 give the addresses
+    q, r = (lane() >> 3) & 0x1, lane() & 0x7   # .x2: lanes 0-15 give the addresses
     x = if L === ColMajor
-        ldmatrix_x2(element(addr, stride, 8 * q, r, L))
+        ldmatrix_x2(element(addr, stride, q << 3, r, L))
     else
-        ldmatrix_x2_trans(element(addr, stride, 8 * q + r, 0, L))
+        ldmatrix_x2_trans(element(addr, stride, (q << 3) + r, 0, L))
     end
     return Fragment{MatrixB, Half2, 2}(unpack(x))
 end
 
-# the (row, col) of a thread's accumulator elements
-@inline function accumulator_element(v)
-    g, t = lane() ÷ 4, lane() % 4
-    return (g + 8 * ((v - 1) ÷ 2), 2t + (v - 1) % 2)
+# A thread's accumulator elements: v = 1, 2 at (g, 2t) and (g, 2t + 1), v = 3, 4 eight rows below
+# (g = lane ÷ 4, t = lane % 4). The loads and stores below address them from the thread's first
+# element with constant offsets, element by element in the source (a loop over v was left rolled
+# by LLVM, its run-time index selecting the fragment's element with compares and selects; p20).
+@inline function accumulator_base(addr, stride, ::Type{L}) where {L}
+    g, t = lane() >> 2, lane() & 0x3
+    return element(addr, stride, g, t << 1, L)
 end
 
-"""
-    MMA.load_c(addr, stride, layout, config)
+# Whether two adjacent elements of a row, (g, 2t) and (g, 2t + 1), can be accessed as one
+# 8-byte vector: in a row-major matrix whose rows start at addresses aligned to `A` bytes
+# (`Val(A)`, given by the caller: GemmKernels' UnsafeAligned layouts guarantee 16), with an even
+# number of 4-byte elements per row in between.
+@inline vector_pairs(::Type{RowMajor}, ::Type{T}, ::Val{A}) where {T, A} = sizeof(T) == 4 && A >= 8
+@inline vector_pairs(::Type{ColMajor}, ::Type{T}, ::Val{A}) where {T, A} = false
 
-Load the warp's 16 × 8 C fragment at `addr`.
+@inline load_pair(p::LLVMPtr{T, AS}) where {T, AS} =
+    (v = unsafe_load(reinterpret(LLVMPtr{NTuple{2, VecElement{T}}, AS}, p), 1, Val(8)); (v[1].value, v[2].value))
+@inline store_pair!(p::LLVMPtr{T, AS}, x1::T, x2::T) where {T, AS} =
+    unsafe_store!(reinterpret(LLVMPtr{NTuple{2, VecElement{T}}, AS}, p), (VecElement(x1), VecElement(x2)), 1, Val(8))
+
 """
-@inline function load_c(addr::LLVMPtr{T}, stride, ::Type{L}, ::Type{Config{16, 8, 16, T}}) where {T, L}
-    x = ntuple(Val(4)) do v
-        row, col = accumulator_element(v)
-        unsafe_load(element(addr, stride, row, col, L), 1, Val(sizeof(T)))
+    MMA.load_c(addr, stride, layout, config[, Val(alignment)])
+
+Load the warp's 16 × 8 C fragment at `addr`. With `Val(alignment)`, the caller guarantees that
+the matrix's rows (columns, if column-major) start at addresses aligned to that many bytes;
+row-major C of 4-byte elements is then loaded with 8-byte loads, a pair per instruction.
+"""
+@inline function load_c(addr::LLVMPtr{T}, stride, ::Type{L}, ::Type{Config{16, 8, 16, T}},
+                        align::Val = Val(sizeof(T))) where {T, L}
+    base = accumulator_base(addr, stride, L)
+    below = element(base, stride, 8, 0, L)
+    x = if vector_pairs(L, T, align) && iseven(stride)
+        (load_pair(base)..., load_pair(below)...)
+    else
+        (unsafe_load(base, 1, Val(sizeof(T))), unsafe_load(element(base, stride, 0, 1, L), 1, Val(sizeof(T))),
+         unsafe_load(below, 1, Val(sizeof(T))), unsafe_load(element(below, stride, 0, 1, L), 1, Val(sizeof(T))))
     end
     return Fragment{Accumulator, T, 4}(x)
 end
@@ -202,15 +229,22 @@ A C fragment with every element `value`.
     Fragment{Accumulator, T, 4}(ntuple(_ -> convert(T, value), Val(4)))
 
 """
-    MMA.store_d(addr, frag, stride, layout, config)
+    MMA.store_d(addr, frag, stride, layout, config[, Val(alignment)])
 
-Store the warp's 16 × 8 D fragment `frag` at `addr`.
+Store the warp's 16 × 8 D fragment `frag` at `addr` (`Val(alignment)` as for `load_c`).
 """
 @inline function store_d(addr::LLVMPtr{T}, frag::Fragment{Accumulator, T, 4}, stride, ::Type{L},
-                         ::Type{Config{16, 8, 16, T}}) where {T, L}
-    for v in 1:4
-        row, col = accumulator_element(v)
-        unsafe_store!(element(addr, stride, row, col, L), frag.x[v], 1, Val(sizeof(T)))
+                         ::Type{Config{16, 8, 16, T}}, align::Val = Val(sizeof(T))) where {T, L}
+    base = accumulator_base(addr, stride, L)
+    below = element(base, stride, 8, 0, L)
+    if vector_pairs(L, T, align) && iseven(stride)
+        store_pair!(base, frag.x[1], frag.x[2])
+        store_pair!(below, frag.x[3], frag.x[4])
+    else
+        unsafe_store!(base, frag.x[1], 1, Val(sizeof(T)))
+        unsafe_store!(element(base, stride, 0, 1, L), frag.x[2], 1, Val(sizeof(T)))
+        unsafe_store!(below, frag.x[3], 1, Val(sizeof(T)))
+        unsafe_store!(element(below, stride, 0, 1, L), frag.x[4], 1, Val(sizeof(T)))
     end
     return
 end

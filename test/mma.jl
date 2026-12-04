@@ -28,6 +28,10 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         @test [v.value for p in (Float16(1) .+ afrag).x for v in p] == Float16[2, 3, 4, 5, 6, 7, 8, 9]
         @test Operator.fragtype_accum(op, Layout.Zero{Float32}) == MMA.Fragment{MMA.Accumulator, Float32, 4}
         @test Configs.operator_type("mma", 16, 8, 16, Float16, Float32) == op
+        # the padding of C and D in shared memory that the operators want (none for WMMA)
+        @test Operator.shared_cd_padding(op, true) == 4
+        @test Operator.shared_cd_padding(op, false) == 8
+        @test Operator.shared_cd_padding(Operator.WMMAOp{16, 16, 16, Float16, Float32}, false) == 0
         @test_throws GemmKernels.ConfigError Configs.operator_type("mma", 16, 16, 16, Float16, Float32)
         @test_throws ArgumentError Configs.operator_type("tensor", 16, 8, 16, Float16, Float32)
         @test_throws GemmKernels.ConfigError GemmKernels.check_operator_config(Operator.MMAOp{16, 8, 16, Float16, Float16})
