@@ -874,6 +874,20 @@ function plot_best_configs(all_configs, best_configs)
     plot!(size=(600, 325)) # default (600, 400)
     savefig(p, joinpath(@__DIR__, "$(name(device())).pdf"))
 
+    # the same chart against cuTENSOR's own choice of algorithm (since 4 December 2026)
+    if own && isdefined(Main, :plot_relative)
+        pick(col) = [let bc = select_configs(best_configs, problem)
+                         isempty(bc) ? Float64[] : Float64.(bc[1, col])
+                     end for problem in problems]
+        try
+            Main.plot_relative(labels, pick(:gemmkernels_times), pick(:baseline_own_times);
+                               ylabel = "Performance relative to cuTENSOR (own choice) [%]",
+                               path = joinpath(@__DIR__, "$(name(device())) vs own.pdf"))
+        catch err
+            @warn "The chart against cuTENSOR's own choice failed" exception = err
+        end
+    end
+
     write_best_configs_csv(best_configs, joinpath(@__DIR__, "$(name(device())).csv"))
 end
 
