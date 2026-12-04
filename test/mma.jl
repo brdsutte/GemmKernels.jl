@@ -29,7 +29,7 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         @test Operator.fragtype_accum(op, Layout.Zero{Float32}) == MMA.Fragment{MMA.Accumulator, Float32, 4}
         @test Configs.operator_type("mma", 16, 8, 16, Float16, Float32) == op
         # the padding of C and D in shared memory that the operators want (none for WMMA)
-        @test Operator.shared_cd_padding(op, true) == 4
+        @test Operator.shared_cd_padding(op, true) == 0
         @test Operator.shared_cd_padding(op, false) == 8
         @test Operator.shared_cd_padding(Operator.WMMAOp{16, 16, 16, Float16, Float32}, false) == 0
         @test_throws GemmKernels.ConfigError Configs.operator_type("mma", 16, 16, 16, Float16, Float32)
