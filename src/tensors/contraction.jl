@@ -84,7 +84,8 @@ mutable struct ContractionPlan
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
                              kernel=Kernel.matmul_singlestage, splitK=1, indexing=:default,
                              edge=:pad, permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
-                             alphaPlacement::Symbol=ALPHA_PLACEMENT[])
+                             alphaPlacement::Symbol=ALPHA_PLACEMENT[],
+                             sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[])
         alphaPlacement in (:fragments, :accumulators) ||
             throw(ArgumentError("alphaPlacement must be :fragments or :accumulators, not :$alphaPlacement"))
         permA, permB = nothing, nothing
@@ -99,7 +100,7 @@ mutable struct ContractionPlan
         if algo == ALGO_GETT || algo == ALGO_TGETT
             algorithmPlan =
                 setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
-                                indexing, edge)
+                                indexing, edge, sharedPadding, fuseModes)
 
             unaryOpA = desc.descA.unaryOp
             unaryOpB = desc.descB.unaryOp
@@ -163,7 +164,9 @@ mutable struct ContractionPlan
         indexing=:default,
         edge=:pad,
         permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
-        alphaPlacement::Symbol=ALPHA_PLACEMENT[]
+        alphaPlacement::Symbol=ALPHA_PLACEMENT[],
+        sharedPadding::Symbol=SHARED_PADDING[],
+        fuseModes::Bool=GETTLayout.FUSE_MODES[]
     )
         desc = ContractionDescriptor(
             descA, modeA,
@@ -175,7 +178,7 @@ mutable struct ContractionPlan
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
-                               permute, alphaPlacement)
+                               permute, alphaPlacement, sharedPadding, fuseModes)
     end
 end
 

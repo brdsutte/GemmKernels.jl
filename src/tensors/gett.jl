@@ -21,7 +21,7 @@ end
 
 export createGETTContractionPlan
 function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol=:default,
-                                   edge::Symbol=:pad)
+                                   edge::Symbol=:pad, fuseModes::Bool=GETTLayout.FUSE_MODES[])
     # Get the modes from the contraction descriptor.
     modeA, modeB, modeC, modeD = desc.modeA, desc.modeB, desc.modeC, desc.modeD
 
@@ -298,17 +298,17 @@ function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol
         GETTLayout.createGETTLayout(desc.descA.dataType, desc.descA.extent,
                                     (dimensionsAM, dimensionsAK),
                                     isColMajorA, isLoadStridedA, strideOverA; indexing,
-                                    bounds = boundsA, kmask = kmaskA)
+                                    bounds = boundsA, kmask = kmaskA, fuse = fuseModes)
     TensorLayoutB =
         GETTLayout.createGETTLayout(desc.descB.dataType, desc.descB.extent,
                                     (dimensionsBK, dimensionsBN),
                                     isColMajorB, isLoadStridedB, strideOverB; indexing,
-                                    bounds = boundsB, kmask = kmaskB)
+                                    bounds = boundsB, kmask = kmaskB, fuse = fuseModes)
     TensorLayoutD =
         GETTLayout.createGETTLayout(desc.descD.dataType, desc.descD.extent,
                                     (dimensionsDM, dimensionsDN),
                                     isColMajorD, isStoreStridedD, strideOverD; indexing,
-                                    bounds = boundsD)
+                                    bounds = boundsD, fuse = fuseModes)
 
     return (
         gemmShape,
@@ -351,19 +351,22 @@ export setUpGETTKernel
 # next columns start in the middle of a 128-byte line, and the copies into the tile and the
 # WMMA loads from it conflict on banks (8.1 times as many store conflicts as cuBLAS on TCCG TC20
 # on an RTX 2080 Ti, with B (16 x 64, K contiguous) padded to 48 bytes per column; 3 December
-# 2026). SHARED_PADDING[] = :auto leaves such columns unpadded, packing them into 128-byte lines,
-# and pads the others as :default does. Without a given block shape, :default.
+# 2026). :auto leaves such columns unpadded, packing them into 128-byte lines, and pads the others
+# as :default does; without a given block shape, :default. setUpGETTKernel's (and ContractionPlan's)
+# sharedPadding chooses; SHARED_PADDING[] is its default.
 const SHARED_PADDING = Ref(:default)
-function shared_padding(blockShape, dim::Symbol, T)
+function shared_padding(blockShape, dim::Symbol, T, mode::Symbol = SHARED_PADDING[])
+    mode in (:default, :auto) || throw(ArgumentError("sharedPadding must be :default or :auto, not :$mode"))
     default = 16 ÷ sizeof(T)
-    (SHARED_PADDING[] == :auto && blockShape !== nothing) || return default
+    (mode == :auto && blockShape !== nothing) || return default
     bytes = getproperty(blockShape, dim) * sizeof(T)
     return (bytes <= 64 && 128 % bytes == 0) ? 0 : default
 end
 
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
                          blockShape, warpsPerBlock, computeWarp,
-                         α, β; indexing::Symbol=:default, edge::Symbol=:pad)
+                         α, β; indexing::Symbol=:default, edge::Symbol=:pad,
+                         sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[])
     check_gett_support(desc, β)
 
     (
@@ -372,22 +375,22 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         TensorLayoutB, isColMajorB,
         TensorLayoutC,
         TensorLayoutD, isColMajorD
-    ) = createGETTContractionPlan(desc; indexing, edge)
+    ) = createGETTContractionPlan(desc; indexing, edge, fuseModes)
 
     if (isColMajorA)
         SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descA.dataType},
-                                      shared_padding(blockShape, :M, desc.descA.dataType)}
+                                      shared_padding(blockShape, :M, desc.descA.dataType, sharedPadding)}
     else
         SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descA.dataType},
-                                      shared_padding(blockShape, :K, desc.descA.dataType)}
+                                      shared_padding(blockShape, :K, desc.descA.dataType, sharedPadding)}
     end
 
     if (isColMajorB)
         SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descB.dataType},
-                                      shared_padding(blockShape, :K, desc.descB.dataType)}
+                                      shared_padding(blockShape, :K, desc.descB.dataType, sharedPadding)}
     else
         SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descB.dataType},
-                                      shared_padding(blockShape, :N, desc.descB.dataType)}
+                                      shared_padding(blockShape, :N, desc.descB.dataType, sharedPadding)}
     end
 
     if (operator == Operator.WMMAOp)

@@ -6,8 +6,8 @@ using Serialization, Scratch
 # folder per run and problem, so that it can delete the kernels it no longer needs.
 const KERNEL_CACHE_DIR = Ref{Union{Nothing,String}}(nothing)
 
-# A limit on the registers per thread of the GEMM kernels (ptxas's maxrregcount), or nothing:
-# ptxas's own choice. An experiment: the tuner's best kernel for TCCG TC12 on the RTX 4070
+# The default of plan_matmul's `maxregs`: a limit on the registers per thread of the GEMM kernels
+# (ptxas's maxrregcount), or nothing: ptxas's own choice. An experiment: the tuner's best kernel for TCCG TC12 on the RTX 4070
 # (512 threads, so up to 128 registers) came out with 64 and spilled 16 bytes (3 December 2026).
 const MAXREGS = Ref{Union{Nothing,Int}}(nothing)
 # the cache file of the kernel planned last (the tuner keeps those of its best configurations)
@@ -95,7 +95,8 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
                      transform_regs_to_shared_d = Transform.Elementwise(),
                      epilogue = Epilogue.Default(),
                      kernel = Kernel.matmul_singlestage,
-                     split_k::Integer = 1)
+                     split_k::Integer = 1,
+                     maxregs::Union{Nothing,Int} = MAXREGS[])
     threads = conf.warps_per_block * 32
     blocks = CTASwizzle.number_of_blocks(conf.cta_swizzle, conf.block_shape, conf.matmul_shape)
 
@@ -152,8 +153,8 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     tt = Tuple{map(Core.Typeof, kernel_args)...}
     source = CUDA.GPUCompiler.methodinstance(F, tt)
     #config = CUDA.compiler_config(device())
-    config = MAXREGS[] === nothing ? CUDA.compiler_config(nothing; cap, maxthreads=threads) :
-                                     CUDA.compiler_config(nothing; cap, maxthreads=threads, maxregs=MAXREGS[])
+    config = maxregs === nothing ? CUDA.compiler_config(nothing; cap, maxthreads=threads) :
+                                   CUDA.compiler_config(nothing; cap, maxthreads=threads, maxregs)
     job = CUDA.GPUCompiler.CompilerJob(source, config)
 
     # compile or load from disk
@@ -164,7 +165,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # changes whenever GemmKernels or one of its dependencies is recompiled).
         id = hash((Base.module_build_id(GemmKernels), cap, typeof(kernel),
                    conf, typeof(a), typeof(b), typeof(c), typeof(d), args...,
-                   MAXREGS[] === nothing ? () : (:maxregs, MAXREGS[])))
+                   maxregs === nothing ? () : (:maxregs, maxregs)))
         tmpdir = something(KERNEL_CACHE_DIR[], get_scratch!(GemmKernels, "matmul_cache"))
         path = joinpath(tmpdir, "matmul_$(id).ptx")
         LAST_KERNEL_CACHE_PATH[] = path
