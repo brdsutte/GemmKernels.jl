@@ -257,9 +257,10 @@ struct MMAOp{M, N, K, CT, AT} end
 
 for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor)
     @eval begin
-        @inline fragtype_a(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{CT}}) where {CT, AT} = MMA.Fragment{MMA.MatrixA, NTuple{2, VecElement{CT}}, 4}
-        @inline fragtype_b(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{CT}}) where {CT, AT} = MMA.Fragment{MMA.MatrixB, NTuple{2, VecElement{CT}}, 2}
-        @inline fragtype_accum(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{AT}}) where {CT, AT} = MMA.Fragment{MMA.Accumulator, AT, 4}
+        # A and B: a pair of halves per 8 × 8 matrix (16 × 8 × 16: A 4, B 2; 16 × 8 × 8: A 2, B 1)
+        @inline fragtype_a(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{$layout_type{CT}}) where {K, CT, AT} = MMA.Fragment{MMA.MatrixA, NTuple{2, VecElement{CT}}, K ÷ 4}
+        @inline fragtype_b(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{$layout_type{CT}}) where {K, CT, AT} = MMA.Fragment{MMA.MatrixB, NTuple{2, VecElement{CT}}, K ÷ 8}
+        @inline fragtype_accum(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{$layout_type{AT}}) where {K, CT, AT} = MMA.Fragment{MMA.Accumulator, AT, 4}
     end
 end
 

@@ -180,14 +180,14 @@ copies_variants(tc, base) = Any[[v("best, $c copies"; COPIES = c) for c in COPY_
 const COPY_SCHEMES = String.(split(get(ENV, "GK_COPIES", "block,slice"), ','))
 
 # set = mma (4 December 2026): a sweep's best configuration per TC with WMMA (as tuned) and with
-# mma.sync (Operator.MMAOp, 16 x 8 x 16), and the block shape of cuBLAS's kernel for TC9 on the RTX
-# 2080 Ti (128 x 128 x 32, 2 x 2 warps of 64 x 64) with both operators; twice each
+# mma.sync (Operator.MMAOp), 16 x 8 x 16 and 16 x 8 x 8; twice each. (Until p23 also the block
+# shape of cuBLAS's kernel for TC9 on the RTX 2080 Ti, 128 x 128 x 32 with 2 x 2 warps: never
+# faster than the best with either operator, so dropped.) A variant that does not fit (warp tile,
+# fragments, shared memory) is reported as rejected.
 const MMA_OP = (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 16)
+const MMA8_OP = (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 8)
 function mma_variants(tc, base)
-    cublas = (BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2)
-    list = Any[v("best"), v("best, mma"; MMA_OP...),
-               v("128×128×32, 2×2 warps, wmma 16×16×16"; cublas..., OP_M = 16, OP_N = 16, OP_K = 16),
-               v("128×128×32, 2×2 warps, mma"; cublas..., MMA_OP...)]
+    list = Any[v("best"), v("best, mma"; MMA_OP...), v("best, mma 16×8×8"; MMA8_OP...)]
     return vcat(list, [v(l.label * " (again)", l.split_k; l.overrides...) for l in list])
 end
 

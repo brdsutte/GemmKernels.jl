@@ -28,6 +28,12 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         @test [v.value for p in (Float16(1) .+ afrag).x for v in p] == Float16[2, 3, 4, 5, 6, 7, 8, 9]
         @test Operator.fragtype_accum(op, Layout.Zero{Float32}) == MMA.Fragment{MMA.Accumulator, Float32, 4}
         @test Configs.operator_type("mma", 16, 8, 16, Float16, Float32) == op
+        # 16 x 8 x 8: A 2 pairs, B 1
+        op8 = Operator.MMAOp{16, 8, 8, Float16, Float32}
+        @test Configs.operator_type("mma", 16, 8, 8, Float16, Float32) == op8
+        @test Operator.fragtype_a(op8, Layout.UnsafeAlignedColMajor{Float16}) == MMA.Fragment{MMA.MatrixA, MMA.Half2, 2}
+        @test Operator.fragtype_b(op8, Layout.UnsafeAlignedRowMajor{Float16}) == MMA.Fragment{MMA.MatrixB, MMA.Half2, 1}
+        @test GemmKernels.check_operator_config(op8)
         # the padding of C and D in shared memory that the operators want (none for WMMA)
         @test Operator.shared_cd_padding(op, true) == 0
         @test Operator.shared_cd_padding(op, false) == 8
@@ -42,13 +48,13 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         # (2 x 4 warps of 64 x 32: 16 accumulator fragments of 16 x 8; with 64 x 64, 32, the
         # sliced pipelined kernels exceed the fragment limit, as they do with WMMA)
         function run_gemm(; OPERATOR, kernel, transpose_a, transpose_b, BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = 32,
-                            WARPS_M = 2, WARPS_N = 4, M = 512, N = 384, K = 256)
+                            WARPS_M = 2, WARPS_N = 4, M = 512, N = 384, K = 256, OP_K_MMA = 16)
             problem = WMMAMatrixMultiplication(; M, N, K, AB_type = Float16, CD_type = Float32,
                                                  transpose_a, transpose_b, zero_c = false)
             a, b, c, d = allocate_data(problem)
             initialize_data(problem, a, b, c, d)
             reference = Array(calculate_reference(problem, a, b, c, d))
-            OP_M, OP_N, OP_K = OPERATOR == "mma" ? (16, 8, 16) : (16, 16, 16)
+            OP_M, OP_N, OP_K = OPERATOR == "mma" ? (16, 8, OP_K_MMA) : (16, 16, 16)
             (; config) = prepare(problem; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K,
                                           zero_c = false, kernel, OPERATOR)
             alpha, beta = problem.alpha, problem.beta
@@ -69,8 +75,10 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             push!(kernels, Kernel.matmul_pipelined_async(3), Kernel.matmul_pipelined_async(2; double_buffer = true),
                   Kernel.matmul_sliced(Kernel.matmul_pipelined_async(3), 2))
         end
-        @testcase "GEMM, $kernel, transposed $ta $tb" for kernel in kernels, (ta, tb) in [(false, false), (true, false), (false, true), (true, true)]
-            result, expected = run_gemm(; OPERATOR = "mma", kernel, transpose_a = ta, transpose_b = tb)
+        # 16 x 8 x 16 and 16 x 8 x 8
+        @testcase "GEMM, 16 x 8 x $op_k, $kernel, transposed $ta $tb" for op_k in (16, 8), kernel in kernels,
+                                                                          (ta, tb) in [(false, false), (true, false), (false, true), (true, true)]
+            result, expected = run_gemm(; OPERATOR = "mma", OP_K_MMA = op_k, kernel, transpose_a = ta, transpose_b = tb)
             @test isapprox(result, expected; rtol = sqrt(eps(Float16)))
             wmma, _ = run_gemm(; OPERATOR = "wmma", kernel, transpose_a = ta, transpose_b = tb)
             @test isapprox(result, wmma; rtol = sqrt(eps(Float16)))
@@ -103,15 +111,15 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         end
         contraction_kernels = Any[Kernel.matmul_singlestage, Kernel.matmul_singlestage_sliced(2)]
         capability(device()) >= v"8.0" && push!(contraction_kernels, Kernel.matmul_pipelined_async(3))
-        @testcase "contraction $name, $kernel, D col-major $d_col, $edge" for (name, extents, PERM_M, PERM_N, PERM_K, a_col, b_col) in
+        @testcase "contraction $name, 16 x 8 x $op_k, $kernel, D col-major $d_col, $edge" for (name, extents, PERM_M, PERM_N, PERM_K, a_col, b_col) in
                     [("1.2-1.3-3.2", [200, 136, 128], [1], [2], [3], true, true),
                      ("1.2.3.4-5.1-5.2.3.4", [72, 24, 24, 24, 72], [1], [2, 3, 4], [5], false, true),
                      ("1.2.3.4-1.5.2.6-4.6.3.5", [24, 24, 24, 24, 16, 16], [1, 2], [4, 3], [6, 5], true, false)],
-                kernel in contraction_kernels, d_col in [true, false], edge in ["pad", "partial", "partialk"]
+                kernel in contraction_kernels, d_col in [true, false], edge in ["pad", "partial", "partialk"], op_k in (16, 8)
             problem = WMMATensorContraction(; name, extents, data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
             params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
-                        OP_M = 16, OP_N = 8, OP_K = 16, OPERATOR = "mma", kernel,
+                        OP_M = 16, OP_N = 8, OP_K = op_k, OPERATOR = "mma", kernel,
                         is_A_col_major = a_col, is_B_col_major = b_col, is_D_col_major = d_col,
                         PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity, EDGE = edge)
             @test run_contraction(problem, params)
@@ -121,9 +129,9 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             problem = WMMATensorContraction(; name = "1.2-3.1.4-4.3.2", extents = [64, 48, 64, 32],
                                               data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
-            for (split, permute) in [(1, "none"), (4, "none"), (1, "B"), (4, "AB")]
+            for (split, permute) in [(1, "none"), (4, "none"), (1, "B"), (4, "AB")], op_k in (16, 8)
                 params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
-                            OP_M = 16, OP_N = 8, OP_K = 16, OPERATOR = "mma", kernel = Kernel.matmul_singlestage,
+                            OP_M = 16, OP_N = 8, OP_K = op_k, OPERATOR = "mma", kernel = Kernel.matmul_singlestage,
                             is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
                             PERM_M = [1], PERM_N = [2], PERM_K = [3, 4], cta_swizzle = CTASwizzle.Identity,
                             SPLIT_K = split, PERMUTE = permute)

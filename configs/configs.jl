@@ -311,9 +311,9 @@ function operator_type(OPERATOR, OP_M, OP_N, OP_K, CT, AT)
     if OPERATOR == "wmma"
         return Operator.WMMAOp{OP_M, OP_N, OP_K, CT, AT}
     elseif OPERATOR == "mma"
-        (OP_M, OP_N, OP_K) == (16, 8, 16) ||
-            throw(GemmKernels.ConfigError("OPERATOR = \"mma\" is 16 x 8 x 16, not $OP_M x $OP_N x $OP_K"))
-        return Operator.MMAOp{16, 8, 16, CT, AT}
+        (OP_M, OP_N, OP_K) in ((16, 8, 16), (16, 8, 8)) ||
+            throw(GemmKernels.ConfigError("OPERATOR = \"mma\" is 16 x 8 x 16 or 16 x 8 x 8, not $OP_M x $OP_N x $OP_K"))
+        return Operator.MMAOp{16, 8, OP_K, CT, AT}
     else
         throw(ArgumentError("OPERATOR must be \"wmma\" or \"mma\", not $(repr(OPERATOR))"))
     end

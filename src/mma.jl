@@ -13,9 +13,14 @@ registers per thread), 221 μs against GemmKernels' best WMMA kernel's 328 μs (
 Unlike WMMA, its fragments' thread mapping is documented, so the loads and stores can be chosen:
 `ldmatrix` loads a warp's A or B fragment from shared memory in one instruction.
 
-Supported: `Config{16, 8, 16, Float32}` with Float16 A and B: D (16 × 8) = A (16 × 16) ⋅ B (16 × 8)
-+ C, as one `mma.sync.aligned.m16n8k16` on devices of compute capability 8.0 and higher, and as two
-`mma.sync.aligned.m16n8k8` on 7.5 (chosen when the kernel is compiled, `compute_capability()`).
+Supported, with Float16 A and B and Float32 C and D:
+- `Config{16, 8, 16, Float32}`: D (16 × 8) = A (16 × 16) ⋅ B (16 × 8) + C, as one
+  `mma.sync.aligned.m16n8k16` on devices of compute capability 8.0 and higher, and as two
+  `mma.sync.aligned.m16n8k8` on 7.5 (chosen when the kernel is compiled, `compute_capability()`);
+- `Config{16, 8, 8, Float32}`: D (16 × 8) = A (16 × 8) ⋅ B (8 × 8) + C, as one
+  `mma.sync.aligned.m16n8k8` (7.5 and higher). With half the K per fragment, a kernel holds
+  smaller A and B fragments and loads them more often (fewer registers: TCCG TC15's sliced kernel
+  on sm_75 128 instead of 135 offline); which is faster depends on the configuration (p24).
 
 As with `WMMA`, all functions take the address of the fragment's first element, the leading
 dimension (`stride`, in elements) and the memory layout (`ColMajor`, `RowMajor`), and a warp
@@ -128,6 +133,8 @@ for (name, n) in (("x4", 4), ("x2", 2)), trans in ("", ".trans")
     ret = n == 4 ? :(LLVMStruct4{UInt32}) : :(LLVMStruct2{UInt32})
     @eval @inline $f(p::SharedPtr{T}) where {T} = ccall($intr, llvmcall, $ret, (SharedPtr{T},), p)
 end
+@inline ldmatrix_x1(p::SharedPtr{T}) where {T} = ccall("llvm.nvvm.ldmatrix.sync.aligned.m8n8.x1.b16", llvmcall, UInt32, (SharedPtr{T},), p)
+@inline ldmatrix_x1_trans(p::SharedPtr{T}) where {T} = ccall("llvm.nvvm.ldmatrix.sync.aligned.m8n8.x1.trans.b16", llvmcall, UInt32, (SharedPtr{T},), p)
 
 @inline half2(x::UInt32) = Base.llvmcall("%r = bitcast i32 %0 to <2 x half>\nret <2 x half> %r", Half2, Tuple{UInt32}, x)
 @inline unpack(r::LLVMStruct4{UInt32}) = (half2(r.x1), half2(r.x2), half2(r.x3), half2(r.x4))
@@ -139,7 +146,11 @@ end
 
 # The lane (0-31) and the offsets from it in 32-bit unsigned arithmetic: shifts and masks, no
 # signed division (p20: Int arithmetic on threadIdx added sign extensions and 64-bit multiplies).
-@inline lane() = (CUDA.laneid() - Int32(1)) % UInt32
+# From threadIdx, not %laneid: ptxas can recompute it from the thread index where %laneid kept
+# values in registers (TCCG TC15's sliced kernel on sm_75: 142 instead of 135 registers offline,
+# 134 instead of 128 on the RTX 2080 Ti, where 128 is the most that lets two blocks of 256 threads
+# share an SM; p23).
+@inline lane() = ((threadIdx().x - Int32(1)) % UInt32) & 0x1f
 # the address of element (row, col) (0-based) of a matrix at `addr` with leading dimension `stride`
 # (shared memory: the offset fits in 32 bits)
 @inline element(addr::LLVMPtr{T}, stride, row, col, ::Type{ColMajor}) where {T} =
@@ -179,6 +190,28 @@ a row-major B, whose rows of 8 elements run along N).
     return Fragment{MatrixB, Half2, 2}(unpack(x))
 end
 
+# 16 × 8 × 8: A is the first two 8 × 8 matrices of the 16 × 16 case (rows 0-7 and 8-15, k 0-7),
+# loaded with .x2 (lanes 0-15 give the addresses); B is one 8 × 8 matrix (k 0-7), loaded with .x1
+# (lanes 0-7 give the addresses).
+@inline function load_a(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 8, DT}}) where {L, DT}
+    q, r = (lane() >> 3) & 0x1, lane() & 0x7
+    x = if L === ColMajor
+        ldmatrix_x2_trans(element(addr, stride, q << 3, r, L))
+    else
+        ldmatrix_x2(element(addr, stride, (q << 3) + r, 0, L))
+    end
+    return Fragment{MatrixA, Half2, 2}(unpack(x))
+end
+@inline function load_b(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 8, DT}}) where {L, DT}
+    r = lane() & 0x7
+    x = if L === ColMajor
+        ldmatrix_x1(element(addr, stride, 0, r, L))
+    else
+        ldmatrix_x1_trans(element(addr, stride, r, 0, L))
+    end
+    return Fragment{MatrixB, Half2, 1}((half2(x),))
+end
+
 # A thread's accumulator elements: v = 1, 2 at (g, 2t) and (g, 2t + 1), v = 3, 4 eight rows below
 # (g = lane ÷ 4, t = lane % 4). The loads and stores below address them from the thread's first
 # element with constant offsets, element by element in the source (a loop over v was left rolled
@@ -207,8 +240,8 @@ Load the warp's 16 × 8 C fragment at `addr`. With `Val(alignment)`, the caller 
 the matrix's rows (columns, if column-major) start at addresses aligned to that many bytes;
 row-major C of 4-byte elements is then loaded with 8-byte loads, a pair per instruction.
 """
-@inline function load_c(addr::LLVMPtr{T}, stride, ::Type{L}, ::Type{Config{16, 8, 16, T}},
-                        align::Val = Val(sizeof(T))) where {T, L}
+@inline function load_c(addr::LLVMPtr{T}, stride, ::Type{L}, ::Type{Config{16, 8, K, T}},
+                        align::Val = Val(sizeof(T))) where {K, T, L}
     base = accumulator_base(addr, stride, L)
     below = element(base, stride, 8, 0, L)
     x = if vector_pairs(L, T, align) && iseven(stride)
@@ -225,7 +258,7 @@ end
 
 A C fragment with every element `value`.
 """
-@inline fill_c(value, ::Type{Config{16, 8, 16, T}}) where {T} =
+@inline fill_c(value, ::Type{Config{16, 8, K, T}}) where {K, T} =
     Fragment{Accumulator, T, 4}(ntuple(_ -> convert(T, value), Val(4)))
 
 """
@@ -234,7 +267,7 @@ A C fragment with every element `value`.
 Store the warp's 16 × 8 D fragment `frag` at `addr` (`Val(alignment)` as for `load_c`).
 """
 @inline function store_d(addr::LLVMPtr{T}, frag::Fragment{Accumulator, T, 4}, stride, ::Type{L},
-                         ::Type{Config{16, 8, 16, T}}, align::Val = Val(sizeof(T))) where {T, L}
+                         ::Type{Config{16, 8, K, T}}, align::Val = Val(sizeof(T))) where {K, T, L}
     base = accumulator_base(addr, stride, L)
     below = element(base, stride, 8, 0, L)
     if vector_pairs(L, T, align) && iseven(stride)
@@ -270,6 +303,13 @@ D = A ⋅ B + C for the warp's fragments.
                   (Half2, Half2, Half2, Float32, Float32, Float32, Float32),
                   a.x[3], a.x[4], b.x[2], d.x1, d.x2, d.x3, d.x4)
     end
+    return Fragment{Accumulator, Float32, 4}((d.x1, d.x2, d.x3, d.x4))
+end
+@inline function mma(a::Fragment{MatrixA, Half2, 2}, b::Fragment{MatrixB, Half2, 1},
+                     c::Fragment{Accumulator, Float32, 4}, ::Type{Config{16, 8, 8, Float32}})
+    d = ccall("llvm.nvvm.mma.m16n8k8.row.col.f32.f32", llvmcall, LLVMStruct4{Float32},
+              (Half2, Half2, Half2, Float32, Float32, Float32, Float32),
+              a.x[1], a.x[2], b.x[1], c.x[1], c.x[2], c.x[3], c.x[4])
     return Fragment{Accumulator, Float32, 4}((d.x1, d.x2, d.x3, d.x4))
 end
 
