@@ -306,6 +306,10 @@ end
 # :slice (p16, 4 December 2026): :slice was not faster on the whole (geometric mean -0.8% on the
 # RTX 2080 Ti, -0.3% on the RTX 4070, over the TCs whose best kernel is sliced), 3-7% faster for
 # TC36, TC42, TC45 and TC48, but 10% slower for TC11 and 37% for TC41 on the RTX 2080 Ti.
+# Likewise :interleaved against :block (p17), on the TCs whose best configuration it applies to
+# (28 on the RTX 2080 Ti, 19 on the RTX 4070): geometric mean +0.5% and 0.0%; 3-5% faster for
+# TC42, TC45 and TC48, but 4.7% slower for TC9 on the RTX 2080 Ti (so the barrier stalls are not
+# what limits its epilogue) and 2-3% slower for TC8, TC10 and TC11.
 const SLICE_COPIES = Ref(:block)
 
 function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Config, a, b, c, d,
