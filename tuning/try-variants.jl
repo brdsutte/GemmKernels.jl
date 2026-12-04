@@ -154,6 +154,19 @@ permute_variants(tc, base) = Any[v("best, permutation chosen for its size"; PERM
                                  v("best, default permutation"; PERMVAR = "default"),
                                  v("best, permutation chosen for its size (again)"; PERMVAR = "size")]
 
+# set = edges (4 December 2026, for TCCG TC9 on the RTX 2080 Ti): a sweep's best configuration
+# per TC with block heights of 32, 64 and 128 and each edge handling (padding, partial edge
+# tiles, partial K tiles), the rest as it is; the times of a matched pair show what the
+# padding of M (TC9's best pads M from 72 to 96, a third more writes of D) and of K costs.
+function edge_variants(tc, base)
+    list = Any[v("best")]
+    for bm in (32, 64, 128), edge in ("pad", "partial", "partialk")
+        (bm, edge) == (base.BLOCK_M, base.EDGE) && continue
+        push!(list, v("best, BLOCK_M $bm, $edge"; BLOCK_M = bm, EDGE = edge))
+    end
+    return list
+end
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -312,7 +325,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute") && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -326,6 +339,7 @@ function main()
                     SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
                     SET == "partialk" ? partialk_variants(tc, thesis) :
                     SET == "permute" ? permute_variants(tc, thesis) :
+                    SET == "edges" ? edge_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides) = var
             # a variant without its own number of parts keeps the configuration's (the sets

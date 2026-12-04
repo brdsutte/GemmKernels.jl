@@ -108,6 +108,22 @@ const PROBLEM_TIME_LIMIT = let v = strip(get(ENV, "GK_PROBLEM_TIME_LIMIT", ""))
     isempty(v) ? nothing : parse(Float64, v)
 end
 
+# GK_PATIENCE="WINDOW:PERCENT:MAX" (seconds, %, seconds), e.g. "60:2:900", if set, lets a
+# problem run past its time limit while it is still improving: it stops at the first moment
+# after the limit at which its best time has not improved by PERCENT% or more in the last
+# WINDOW seconds, and at MAX seconds at the latest (4 December 2026). In the full sweeps of 3-4
+# December (8 minutes per TC), 5 TCs on the RTX 2080 Ti and 7 on the RTX 4070 still improved by
+# 2% or more after 6 minutes, and the final best came after 6 minutes for 8 and 19 TCs. Unset,
+# every problem stops at its limit, as before.
+const PATIENCE = let v = strip(get(ENV, "GK_PATIENCE", ""))
+    if isempty(v)
+        nothing
+    else
+        w, pct, mx = parse.(Float64, split(v, ":"))
+        (; window = w, factor = 1 - pct / 100, max = mx)
+    end
+end
+
 # GK_SEED (an integer), if set, seeds the random order of every problem (and the model order's
 # random slots), so that runs are reproducible and repetitions with different seeds can be
 # compared; unset, every run draws a different random order, as before.
@@ -1661,6 +1677,10 @@ function main()
 
             # Start the problem's clock (see the time accounting above)
             sweep_start = time()
+            # GK_PATIENCE: when the best last improved by the required factor, and that best
+            last_gain = Ref(sweep_start)
+            gain_reference = Ref(Inf)
+            extended = Ref(false)
             sweep_start_date = now()
             excluded_time = sweep_start - prep_t0
             println(" - starting the clock after $(prettytime(excluded_time)) of preparations, " *
@@ -2023,6 +2043,10 @@ function main()
                                     n > 0 && @info "New best for $(problem.name): $n neighbours queued"
                                 end
                                 best_time = min(best_time, ranked_time(config))
+                                if PATIENCE !== nothing && best_time <= PATIENCE.factor * gain_reference[]
+                                    last_gain[] = time()
+                                    gain_reference[] = best_time
+                                end
                             end
                             @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
                         end
@@ -2187,11 +2211,13 @@ function main()
                         stop_reason = if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
                             finish!(p)
                             "found a configuration that beats the baseline (GK_TARGET=$TARGET)"
-                        elseif (time() - sweep_start) > time_limits[problem]
+                        elseif (time() - sweep_start) > time_limits[problem] &&
+                               (PATIENCE === nothing || time() - last_gain[] > PATIENCE.window ||
+                                time() - sweep_start > PATIENCE.max)
                             # (not ProgressMeter's default "Aborted before all tasks were
                             # completed" in red: stopping at the time limit is the normal end)
                             cancel(p, "Time limit reached after $nfinished of $njobs configurations", :normal)
-                            "reached time limit"
+                            extended[] ? "stopped improving (GK_PATIENCE) after the time limit" : "reached time limit"
                         else
                             nothing
                         end
@@ -2222,6 +2248,11 @@ function main()
                             break
                         end
 
+                        # still improving past the time limit (GK_PATIENCE): note it once
+                        if !extended[] && (time() - sweep_start) > time_limits[problem]
+                            extended[] = true
+                            println(" - still improving at the time limit: continuing (GK_PATIENCE)")
+                        end
                         # check the time limit again in 5 s, or right when it is reached
                         sleep(clamp(time_limits[problem] - (time() - sweep_start), 0.1, 5))
                     end
