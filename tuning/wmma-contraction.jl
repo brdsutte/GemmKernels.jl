@@ -738,7 +738,10 @@ function create_params(row)
     OP_M = row.OP_M
     OP_N = row.OP_N
     OP_K = row.OP_K
-    kernel = kernel_string_to_function(row.kernel_str)
+    # the sliced kernels' scheme of copies (COPIES, which phase 3 records; see Kernel.SLICE_COPIES);
+    # configurations from before that dimension have no COPIES column
+    COPIES = hasproperty(row, :COPIES) && !ismissing(row.COPIES) && !isempty(row.COPIES) ? Symbol(row.COPIES) : Kernel.SLICE_COPIES[]
+    kernel = kernel_string_to_function(row.kernel_str; copies = COPIES)
     is_A_col_major = row.is_A_col_major
     is_B_col_major = row.is_B_col_major
     is_D_col_major = row.is_D_col_major
@@ -771,9 +774,11 @@ function create_params(row)
        INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR)
 end
 
-function kernel_string_to_function(str)
+# copies: the sliced kernels' scheme of passing C and D through shared memory (see
+# Kernel.SLICE_COPIES; a configuration's COPIES, which tune.jl's phase 3 chooses)
+function kernel_string_to_function(str; copies::Symbol = Kernel.SLICE_COPIES[])
     if occursin("_sliced_", str)
-        return Kernel.matmul_sliced(kernel_string_to_function(kernel_base(str)), kernel_slices(str))
+        return Kernel.matmul_sliced(kernel_string_to_function(kernel_base(str)), kernel_slices(str); copies)
     elseif str == "singlestage"
         return Kernel.matmul_singlestage
     elseif str == "pipelined"

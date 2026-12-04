@@ -234,6 +234,13 @@ RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
 # applies) and keeps the faster (GK_ALPHA_CHOICE=1, the default; see benchmark_problem); with 0,
 # only GK_ALPHA's placement.
 const ALPHA_CHOICE = get(ENV, "GK_ALPHA_CHOICE", "1") == "1"
+# Likewise, phase 3 times each candidate whose kernel is sliced with each of these schemes of
+# passing C and D through shared memory (Kernel.SLICE_COPIES; GK_COPIES_CHOICE, default
+# block,slice,interleaved; block alone restores the earlier phase 3), skipping a scheme that
+# falls back to one already timed for the configuration (Kernel.slice_scheme), and keeps the
+# fastest (COPIES). None is faster everywhere: against block, slice and interleaved were 3-7%
+# faster for some TCs and up to 37% slower for others (p16, p17, 4 December 2026).
+const COPIES_CHOICE = Symbol.(split(get(ENV, "GK_COPIES_CHOICE", "block,slice,interleaved"), ','))
 
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
@@ -835,10 +842,23 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         # points slower on both GPUs), so phase 3 keeps the faster per configuration (ALPHA)
         placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
                      ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
-        for alpha in placements
-            args = prepare(problem, data...; params..., ALPHA = alpha)
-            push!(variants, (; kind = :ours, config, alpha, times = Float64[], clocks = Float64[],
-                               run = () -> execute(problem, data...; args...)))
+        sliced = Kernel.slice_count(params.kernel) > 1
+        schemes_timed = Set{Symbol}()
+        for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
+            row = merge(copy(config), (; COPIES = string(copies)))
+            params = create_params(row)
+            for alpha in placements
+                args = prepare(problem, data...; params..., ALPHA = alpha)
+                if sliced
+                    # the scheme the kernel uses (Kernel.slice_scheme falls back to :block where
+                    # a scheme doesn't fit the configuration): time each once
+                    conf = args.plan.algorithmPlan.gemmConf
+                    used = typeof(Kernel.slice_scheme(conf, Val(Kernel.slice_count(params.kernel)), Val(copies))).parameters[1]
+                    alpha == first(placements) && (used in schemes_timed ? break : push!(schemes_timed, used))
+                end
+                push!(variants, (; kind = :ours, config, alpha, copies = string(copies), times = Float64[], clocks = Float64[],
+                                   run = () -> execute(problem, data...; args...)))
+            end
         end
     end
 
@@ -877,7 +897,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              unpadded_MNK = unpadded_MNK,
                              padded_MNK = padded_MNK,
                              copy(config)...,
-                             ALPHA = v.alpha)
+                             ALPHA = v.alpha,
+                             COPIES = v.copies)
         end
     end
 
@@ -917,6 +938,7 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     best_configs.baseline_own_clocks = Vector{Float64}[]
     best_configs.padded_extents = Vector{Int}[]
     hasproperty(best_configs, :ALPHA) || (best_configs.ALPHA = String[])
+    hasproperty(best_configs, :COPIES) || (best_configs.COPIES = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 
