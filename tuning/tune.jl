@@ -254,6 +254,9 @@ const OPERATOR_SHAPES = Dict("wmma" => nothing,
                              "mma8" => (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 8))
 all(in(keys(OPERATOR_SHAPES)), OPERATOR_CHOICE) ||
     error("GK_OPERATOR_CHOICE: unknown operator in $(join(OPERATOR_CHOICE, ',')) (wmma, mma, mma8)")
+# a configuration (a DataFrame row, or a NamedTuple made from one) as a NamedTuple
+as_namedtuple(config::NamedTuple) = config
+as_namedtuple(config) = copy(config)
 # the configuration with the operator `op`, or nothing if it does not fit
 function with_operator(config, op)
     shape = OPERATOR_SHAPES[op]
@@ -261,7 +264,7 @@ function with_operator(config, op)
     warp_m, warp_n = config.BLOCK_M ÷ config.WARPS_M, config.BLOCK_N ÷ config.WARPS_N
     (warp_m % shape.OP_M == 0 && warp_n % shape.OP_N == 0 && config.BLOCK_K % shape.OP_K == 0) || return nothing
     (warp_m ÷ shape.OP_M) * (warp_n ÷ shape.OP_N) > FRAGMENT_LIMIT && return nothing
-    return merge(copy(config), shape)
+    return merge(as_namedtuple(config), shape)
 end
 
 # When benchmarking the best configurations, how many samples to take.
@@ -870,7 +873,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         opconfig === nothing && continue
         schemes_timed = Set{Symbol}()
         for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
-            row = merge(copy(opconfig), (; COPIES = string(copies)))
+            row = merge(as_namedtuple(opconfig), (; COPIES = string(copies)))
             params = create_params(row)
             for alpha in placements
                 args = try
@@ -928,7 +931,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              padded_extents = collect(padded_extents),
                              unpadded_MNK = unpadded_MNK,
                              padded_MNK = padded_MNK,
-                             copy(config)...,
+                             as_namedtuple(config)...,
                              ALPHA = v.alpha,
                              COPIES = v.copies,
                              OPERATOR = get(config, :OPERATOR, "wmma"))
