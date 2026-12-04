@@ -968,7 +968,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl
