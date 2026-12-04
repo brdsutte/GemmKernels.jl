@@ -4,7 +4,7 @@ module Operator
 using CUDA
 using GemmKernels
 using GemmKernels.Tiling
-using GemmKernels: LocalArray, @immutable
+using GemmKernels: LocalArray, @immutable, MMA
 using LLVMLoopInfo: @loopinfo
 
 # -------------------------------------
@@ -243,6 +243,54 @@ function mma(::Type{WMMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, 
     conf = WMMA.Config{M, N, K, AT}
     return WMMA.mma(a_frag, b_frag, c_frag, conf)
 end
+
+# ---
+# MMA
+# ---
+
+# The tensor cores through mma.sync instead of WMMA (see the MMA module): a 16 x 8 x 16
+# operator. As for WMMAOp, CT and AT must be the element types of the shared memory layouts (the
+# fragments are loaded and stored directly).
+struct MMAOp{M, N, K, CT, AT} end
+
+@inline shape(::Type{MMAOp{M, N, K, CT, AT}}) where {M, N, K, CT, AT} = (M = M, N = N, K = K)
+
+for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor)
+    @eval begin
+        @inline fragtype_a(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{CT}}) where {CT, AT} = MMA.Fragment{MMA.MatrixA, CT, 8}
+        @inline fragtype_b(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{CT}}) where {CT, AT} = MMA.Fragment{MMA.MatrixB, CT, 4}
+        @inline fragtype_accum(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{AT}}) where {CT, AT} = MMA.Fragment{MMA.Accumulator, AT, 4}
+    end
+end
+
+# convert_index_func: as for WMMAOp
+for (layout_type, mma_layout_type, convert_index_func) in [
+                                        (Layout.ColMajor, MMA.ColMajor, identity),
+                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity),
+                                        (Layout.RowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+                                       ]
+    for (f, T) in ((:load_a, :CT), (:load_b, :CT), (:load_c, :AT))
+        @eval @inline function $f(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{$layout_type{$T}}, workspace, tile::Tile) where {M, N, K, CT, AT}
+            linear_base = linearise($convert_index_func(tile.base), size(workspace))
+            linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
+            ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof($T)
+            return MMA.$f(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT})
+        end
+    end
+    @eval @inline function store_d(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{$layout_type{AT}}, workspace, frag, tile::Tile) where {M, N, K, CT, AT}
+        linear_base = linearise($convert_index_func(tile.base), size(workspace))
+        linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
+        ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof(AT)
+        MMA.store_d(ptr, frag, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT})
+    end
+end
+
+@inline load_c(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{Layout.Zero{AT}}, workspace, tile::Tile) where {M, N, K, CT, AT} =
+    MMA.fill_c(zero(AT), MMA.Config{M, N, K, AT})
+
+@inline mma(::Type{MMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT} =
+    MMA.mma(a_frag, b_frag, c_frag, MMA.Config{M, N, K, AT})
 
 # -----------
 # WMMAComplex

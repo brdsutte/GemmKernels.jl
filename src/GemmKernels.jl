@@ -3,6 +3,9 @@ module GemmKernels
 using CUDA
 using LinearAlgebra
 
+# tensor-core programming (alongside CUDA.WMMA)
+include("mma.jl")
+
 # utilities
 include("tiling.jl")
 include("array.jl")
