@@ -185,24 +185,59 @@ end
 # fragment lies in one slice) and of the thread tiles of C and D, the default epilogue, and
 # no split-K.
 
-struct MatmulSinglestageSliced{Slices} end
+struct MatmulSinglestageSliced{Slices, Copies} end
 
-function matmul_singlestage_sliced(slices::Integer = 2)
+function matmul_singlestage_sliced(slices::Integer = 2; copies::Symbol = SLICE_COPIES[])
     1 ≤ slices ≤ 64 && ispow2(slices) || throw(ArgumentError("The number of slices must be a power of two between 1 and 64"))
-    return MatmulSinglestageSliced{Int(slices)}()
+    copies in (:slice, :block) || throw(ArgumentError("copies must be :slice or :block, not $(repr(copies))"))
+    return MatmulSinglestageSliced{Int(slices), copies}()
 end
 
 slice_count(::MatmulSinglestageSliced{SLICES}) where {SLICES} = SLICES
 
-# The copies of a slice iterate over the copy tiles of the whole block tile, as the other
-# kernels do, and skip those outside the slice (a thread tile lies wholly in one slice, as the
-# slice width is a multiple of its width): so no tile type of a new size is needed.
 @inline tile_n(tile) = tile.base.N + tile.offset.N
 
-function (kernel::MatmulSinglestageSliced{SLICES})(conf::GemmKernels.Config, a, b, c, d,
+# The copy tiles of C and D for slice s (columns s W to (s + 1) W - 1 of the block tile, W =
+# block_shape.N / SLICES) that the warp copies, and whether the caller must skip those outside
+# the slice. With copies = :slice (the default, SLICE_COPIES), the copies iterate over the
+# slice only, in warp tiles of as many elements as mem_cd_warp, laid out within the slice as
+# mem_cd_warp is within the block tile (adjacent_elements). With :block, or where such a tile
+# doesn't fit the slice, they iterate over the copy tiles of the whole block tile, as the
+# unsliced kernels do, and skip those outside the slice (a thread tile lies wholly in one
+# slice, as the slice width is a multiple of its width): (SLICES - 1) / SLICES of the
+# iterations do nothing. For TCCG TC9 (K = 72, so the epilogue weighs heavily), the skipped
+# iterations' loop overhead was about a quarter of the instructions its best kernel executed
+# on the RTX 2080 Ti (singlestage_sliced_4), and an eighth on the RTX 4070 (Nsight Compute).
+@inline function slice_copy_tiles(conf, ::Val{SLICES}, ::Val{COPIES}, s, warpId) where {SLICES, COPIES}
+    W = conf.block_shape.N ÷ SLICES
+    warp = slice_warp_tile(Val(COPIES), Val(conf.block_shape.M), Val(W), Val(conf.mem_cd_warp),
+                           Val(conf.mem_cd_thread), Val(conf.is_cd_col_major))
+    if warp === nothing
+        return parallelise(Tile(conf.block_shape).MN, Tile(conf.mem_cd_warp), warpId, conf.warps_per_block, conf.is_cd_col_major), true
+    else
+        slice = translate_offset(Tile((M = conf.block_shape.M, N = W)), (M = 0, N = s * W))
+        return parallelise(slice, warp, warpId, conf.warps_per_block, conf.is_cd_col_major), false
+    end
+end
+
+# the warp tile of the copies of a slice (see slice_copy_tiles), or nothing
+@generated function slice_warp_tile(::Val{COPIES}, ::Val{BM}, ::Val{W}, ::Val{mem_warp}, ::Val{mem_thread},
+                                    ::Val{col_major}) where {COPIES, BM, W, mem_warp, mem_thread, col_major}
+    COPIES === :slice || return :(nothing)
+    n = mem_warp.M * mem_warp.N
+    m, w = col_major ? (min(n, BM), n ÷ min(n, BM)) : (n ÷ min(n, W), min(n, W))
+    m * w == n && BM % m == 0 && W % w == 0 && m % mem_thread.M == 0 && w % mem_thread.N == 0 ||
+        return :(nothing)
+    return :(Tile((M = $m, N = $w)))
+end
+
+# the copy scheme of new sliced kernels (see slice_copy_tiles): :slice or :block
+const SLICE_COPIES = Ref(:slice)
+
+function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Config, a, b, c, d,
                                                    transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                                                    transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
-                                                   epilogue) where {SLICES}
+                                                   epilogue) where {SLICES, COPIES}
     # Calculate the number of fragments needed to fully cover a warp tile
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
@@ -225,9 +260,10 @@ function (kernel::MatmulSinglestageSliced{SLICES})(conf::GemmKernels.Config, a, 
     shmem_c = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_c_layout), Layout.physical_size(conf.shared_c_layout, (M = conf.block_shape.M, N = W)))
 
     @loopinfo unroll for s = 0 : SLICES - 1
-        @loopinfo unroll for mem_tile = parallelise(block_tile.MN, Tile(conf.mem_cd_warp), warpId, conf.warps_per_block, conf.is_cd_col_major)
+        mem_tiles, skip = slice_copy_tiles(conf, Val(SLICES), Val(COPIES), s, warpId)
+        @loopinfo unroll for mem_tile = mem_tiles
             @loopinfo unroll for thread_tile = parallelise(mem_tile, Tile(conf.mem_cd_thread), laneId, 32, conf.is_cd_col_major)
-                if s * W <= tile_n(thread_tile) < (s + 1) * W
+                if !skip || s * W <= tile_n(thread_tile) < (s + 1) * W
                     x = @inbounds Layout.load(conf.global_c_layout, c, translate_base(thread_tile, (M = block_i, N = block_j)))
                     x = transf_gl2sh_c(x, thread_tile)
                     @inbounds Layout.store!(conf.shared_c_layout, shmem_c, x, translate_offset(thread_tile, (M = 0, N = -s * W)))
@@ -325,9 +361,10 @@ function (kernel::MatmulSinglestageSliced{SLICES})(conf::GemmKernels.Config, a, 
 
         sync_threads()
 
-        @loopinfo unroll for mem_tile = parallelise(block_tile.MN, Tile(conf.mem_cd_warp), warpId, conf.warps_per_block, conf.is_cd_col_major)
+        mem_tiles, skip = slice_copy_tiles(conf, Val(SLICES), Val(COPIES), s, warpId)
+        @loopinfo unroll for mem_tile = mem_tiles
             @loopinfo unroll for thread_tile = parallelise(mem_tile, Tile(conf.mem_cd_thread), laneId, 32, conf.is_cd_col_major)
-                if s * W <= tile_n(thread_tile) < (s + 1) * W
+                if !skip || s * W <= tile_n(thread_tile) < (s + 1) * W
                     x = @inbounds Layout.load(conf.shared_d_layout, shmem_d, translate_offset(thread_tile, (M = 0, N = -s * W)))
                     x = transf_sh2gl_d(x, thread_tile)
                     @inbounds Layout.store!(conf.global_d_layout, d, x, translate_base(thread_tile, (M = block_i, N = block_j)))
@@ -360,7 +397,7 @@ function matmul_pipelined(conf::GemmKernels.Config, a, b, c, d,
                           transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                           transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                           epilogue)
-    run_kernel(matmul_pipelined, Val(1), conf, a, b, c, d,
+    run_kernel(matmul_pipelined, Val(1), Val(:slice), conf, a, b, c, d,
                transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                epilogue)
@@ -368,10 +405,10 @@ end
 
 # the kernel, with C and D passed through shared memory whole (SLICES = 1) or in slices (see
 # matmul_sliced)
-@inline function run_kernel(::typeof(matmul_pipelined), ::Val{SLICES}, conf::GemmKernels.Config, a, b, c, d,
+@inline function run_kernel(::typeof(matmul_pipelined), ::Val{SLICES}, ::Val{COPIES}, conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
-                            epilogue) where {SLICES}
+                            epilogue) where {SLICES, COPIES}
     # Calculate the number of fragments needed to fully cover a warp tile
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
@@ -415,7 +452,7 @@ end
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
-        c_frags = load_c_sliced(Val(SLICES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
+        c_frags = load_c_sliced(Val(SLICES), Val(COPIES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
                                 block_i, block_j, warpId, laneId, warp_tile)
     end
 
@@ -579,7 +616,7 @@ end
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
-        store_d_sliced(Val(SLICES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
+        store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
                        block_i, block_j, warpId, laneId,
                        @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     end
@@ -607,16 +644,16 @@ function matmul_pipelined_ng(conf::GemmKernels.Config, a, b, c, d,
                              transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                              transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                              epilogue)
-    run_kernel(matmul_pipelined_ng, Val(1), conf, a, b, c, d,
+    run_kernel(matmul_pipelined_ng, Val(1), Val(:slice), conf, a, b, c, d,
                transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                epilogue)
 end
 
-@inline function run_kernel(::typeof(matmul_pipelined_ng), ::Val{SLICES}, conf::GemmKernels.Config, a, b, c, d,
+@inline function run_kernel(::typeof(matmul_pipelined_ng), ::Val{SLICES}, ::Val{COPIES}, conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
-                            epilogue) where {SLICES}
+                            epilogue) where {SLICES, COPIES}
     # Calculate the number of fragments needed to fully cover a warp tile
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
@@ -660,7 +697,7 @@ end
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
-        c_frags = load_c_sliced(Val(SLICES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
+        c_frags = load_c_sliced(Val(SLICES), Val(COPIES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
                                 block_i, block_j, warpId, laneId, warp_tile)
     end
 
@@ -834,7 +871,7 @@ end
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
-        store_d_sliced(Val(SLICES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
+        store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
                        block_i, block_j, warpId, laneId,
                        @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     end
@@ -907,16 +944,16 @@ function (kernel::MatmulPipelinedAsync)(conf::GemmKernels.Config, a, b, c, d,
                                         transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                                         transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                                         epilogue)
-    run_kernel(kernel, Val(1), conf, a, b, c, d,
+    run_kernel(kernel, Val(1), Val(:slice), conf, a, b, c, d,
                transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                epilogue)
 end
 
-@inline function run_kernel(::MatmulPipelinedAsync{STAGES, false}, ::Val{SLICES}, conf::GemmKernels.Config, a, b, c, d,
+@inline function run_kernel(::MatmulPipelinedAsync{STAGES, false}, ::Val{SLICES}, ::Val{COPIES}, conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
-                            epilogue) where {STAGES, SLICES}
+                            epilogue) where {STAGES, SLICES, COPIES}
     # Calculate the number of fragments needed to fully cover a warp tile
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
@@ -960,7 +997,7 @@ end
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
-        c_frags = load_c_sliced(Val(SLICES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
+        c_frags = load_c_sliced(Val(SLICES), Val(COPIES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
                                 block_i, block_j, warpId, laneId, warp_tile)
     end
 
@@ -1087,7 +1124,7 @@ end
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
-        store_d_sliced(Val(SLICES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
+        store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
                        block_i, block_j, warpId, laneId,
                        @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     end
@@ -1101,10 +1138,10 @@ end
 # everywhere: on an RTX 6000 Ada, double buffering made TCCG TC13 (32 x 32 tiles, 4 warps)
 # 34-40% faster, but TC20 with 128 x 128 tiles and 8 warps 7-8% slower, where the other warps
 # already hide the fragment loads. Use as `Kernel.matmul_pipelined_async(stages; double_buffer = true)`.
-@inline function run_kernel(::MatmulPipelinedAsync{STAGES, true}, ::Val{SLICES}, conf::GemmKernels.Config, a, b, c, d,
+@inline function run_kernel(::MatmulPipelinedAsync{STAGES, true}, ::Val{SLICES}, ::Val{COPIES}, conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
-                            epilogue) where {STAGES, SLICES}
+                            epilogue) where {STAGES, SLICES, COPIES}
     # Calculate the number of fragments needed to fully cover a warp tile
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
@@ -1148,7 +1185,7 @@ end
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
-        c_frags = load_c_sliced(Val(SLICES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
+        c_frags = load_c_sliced(Val(SLICES), Val(COPIES), conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
                                 block_i, block_j, warpId, laneId, warp_tile)
     end
 
@@ -1324,7 +1361,7 @@ end
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
-        store_d_sliced(Val(SLICES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
+        store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
                        block_i, block_j, warpId, laneId,
                        @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     end
@@ -1360,15 +1397,16 @@ end
 # own. Requirements (checked by `check_kernel`): those of the kernel, those of
 # matmul_singlestage_sliced (block_shape.N / slices a multiple of the operator's N and of the
 # copies of C and D, the default epilogue, no split-K).
-struct MatmulSliced{Kernel, Slices} end
+struct MatmulSliced{Kernel, Slices, Copies} end
 
-function matmul_sliced(kernel, slices::Integer)
+function matmul_sliced(kernel, slices::Integer; copies::Symbol = SLICE_COPIES[])
+    copies in (:slice, :block) || throw(ArgumentError("copies must be :slice or :block, not $(repr(copies))"))
     1 ≤ slices ≤ 64 && ispow2(slices) ||
         throw(ArgumentError("The number of slices must be a power of 2 between 1 and 64, not $slices"))
-    kernel === matmul_singlestage && return matmul_singlestage_sliced(slices)
+    kernel === matmul_singlestage && return matmul_singlestage_sliced(slices; copies)
     (kernel === matmul_pipelined || kernel === matmul_pipelined_ng || kernel isa MatmulPipelinedAsync) ||
         throw(ArgumentError("No sliced variant of $kernel"))
-    return MatmulSliced{typeof(kernel), Int(slices)}()
+    return MatmulSliced{typeof(kernel), Int(slices), copies}()
 end
 
 slice_count(::MatmulSliced{K, SLICES}) where {K, SLICES} = SLICES
@@ -1376,19 +1414,19 @@ slice_count(::MatmulSliced{K, SLICES}) where {K, SLICES} = SLICES
 base_kernel(::MatmulSliced{K}) where {K} = K.instance
 base_kernel(kernel) = kernel
 
-(::MatmulSliced{K, SLICES})(conf::GemmKernels.Config, a, b, c, d,
+(::MatmulSliced{K, SLICES, COPIES})(conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
-                            epilogue) where {K, SLICES} =
-    run_kernel(K.instance, Val(SLICES), conf, a, b, c, d,
+                            epilogue) where {K, SLICES, COPIES} =
+    run_kernel(K.instance, Val(SLICES), Val(COPIES), conf, a, b, c, d,
                transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                epilogue)
 
 # (1, 2) C into registers, slice by slice: cooperatively from global to shared memory, then each
 # warp loads the fragments of its tile that lie in the slice (as matmul_singlestage_sliced)
-@inline function load_c_sliced(::Val{SLICES}, conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
-                               block_i, block_j, warpId, laneId, warp_tile) where {SLICES}
+@inline function load_c_sliced(::Val{SLICES}, ::Val{COPIES}, conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue,
+                               block_i, block_j, warpId, laneId, warp_tile) where {SLICES, COPIES}
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
     block_tile = Tile(conf.block_shape)
@@ -1398,9 +1436,10 @@ base_kernel(kernel) = kernel
     shmem_c = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_c_layout), Layout.physical_size(conf.shared_c_layout, (M = conf.block_shape.M, N = W)))
 
     @loopinfo unroll for s = 0 : SLICES - 1
-        @loopinfo unroll for mem_tile = parallelise(block_tile.MN, Tile(conf.mem_cd_warp), warpId, conf.warps_per_block, conf.is_cd_col_major)
+        mem_tiles, skip = slice_copy_tiles(conf, Val(SLICES), Val(COPIES), s, warpId)
+        @loopinfo unroll for mem_tile = mem_tiles
             @loopinfo unroll for thread_tile = parallelise(mem_tile, Tile(conf.mem_cd_thread), laneId, 32, conf.is_cd_col_major)
-                if s * W <= tile_n(thread_tile) < (s + 1) * W
+                if !skip || s * W <= tile_n(thread_tile) < (s + 1) * W
                     x = @inbounds Layout.load(conf.global_c_layout, c, translate_base(thread_tile, (M = block_i, N = block_j)))
                     x = transf_gl2sh_c(x, thread_tile)
                     @inbounds Layout.store!(conf.shared_c_layout, shmem_c, x, translate_offset(thread_tile, (M = 0, N = -s * W)))
@@ -1430,8 +1469,8 @@ end
 # its tile that lie in the slice to shared memory, then the threads cooperatively copy the slice
 # to global memory (as matmul_singlestage_sliced). Shared memory may alias the buffers of A
 # and B: the caller makes sure that all warps are done with those.
-@inline function store_d_sliced(::Val{SLICES}, conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
-                                block_i, block_j, warpId, laneId, warp_tile) where {SLICES}
+@inline function store_d_sliced(::Val{SLICES}, ::Val{COPIES}, conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
+                                block_i, block_j, warpId, laneId, warp_tile) where {SLICES, COPIES}
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
     block_tile = Tile(conf.block_shape)
@@ -1452,9 +1491,10 @@ end
 
         sync_threads()
 
-        @loopinfo unroll for mem_tile = parallelise(block_tile.MN, Tile(conf.mem_cd_warp), warpId, conf.warps_per_block, conf.is_cd_col_major)
+        mem_tiles, skip = slice_copy_tiles(conf, Val(SLICES), Val(COPIES), s, warpId)
+        @loopinfo unroll for mem_tile = mem_tiles
             @loopinfo unroll for thread_tile = parallelise(mem_tile, Tile(conf.mem_cd_thread), laneId, 32, conf.is_cd_col_major)
-                if s * W <= tile_n(thread_tile) < (s + 1) * W
+                if !skip || s * W <= tile_n(thread_tile) < (s + 1) * W
                     x = @inbounds Layout.load(conf.shared_d_layout, shmem_d, translate_offset(thread_tile, (M = 0, N = -s * W)))
                     x = transf_sh2gl_d(x, thread_tile)
                     @inbounds Layout.store!(conf.global_d_layout, d, x, translate_base(thread_tile, (M = block_i, N = block_j)))
