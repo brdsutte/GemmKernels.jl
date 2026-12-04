@@ -123,6 +123,14 @@ async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 # support it; precheck_config rejects the other combinations without a worker.
 const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), ','))
 
+# <kernel>_direct (Kernel.matmul_direct): a kernel with C and D straight between the registers
+# and global memory, without shared memory or barriers for them (mma.sync only: the configurations
+# with another operator shape, or with split-K, are rejected without a worker). Opt-in
+# (GEMMKERNELS_TUNE_DIRECT=1: every base kernel, not the sliced ones), while it is untimed.
+const TUNE_DIRECT = get(ENV, "GEMMKERNELS_TUNE_DIRECT", "0") == "1"
+TUNE_DIRECT && append!(KERNEL_STRINGS, [k * "_direct" for k in BASE_KERNEL_STRINGS])
+kernel_direct(str) = ModelOrder.is_direct(str)
+
 # GPU memory a configuration allocates on top of the problem's tensors (tune.jl adds it to the
 # measurement worker's memory limit): the split-K workspace, one partial tile per part and
 # output tile, in the accumulator type (Float32), for the largest padding (as sizeof(problem))
@@ -634,6 +642,10 @@ function precheck_config(config; max_shmem)
     if slices > 1
         (BLOCK_N % slices != 0 || (BLOCK_N ÷ slices) % OP_N != 0 || SPLIT_K != 1) && return rejected
     end
+    # check_kernel, plan_matmul: the direct kernels need mma.sync (operator shape 16 x 8) and no
+    # split-K, and have no sliced variant
+    direct = kernel_direct(kernel_str)
+    direct && ((OP_M, OP_N) != (16, 8) || SPLIT_K != 1 || slices > 1) && return rejected
     # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
     if SPLIT_K != 1
         kernel_str in ("pipelined", "pipelined_ng") && return rejected
@@ -668,7 +680,7 @@ function precheck_config(config; max_shmem)
         pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
         pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
     end
-    shmem = max(4 * BLOCK_M * BLOCK_N ÷ slices,
+    shmem = max(direct ? 0 : 4 * BLOCK_M * BLOCK_N ÷ slices,
                 stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
     shmem > max_shmem && return rejected
 
@@ -777,7 +789,9 @@ end
 # copies: the sliced kernels' scheme of passing C and D through shared memory (see
 # Kernel.SLICE_COPIES; a configuration's COPIES, which tune.jl's phase 3 chooses)
 function kernel_string_to_function(str; copies::Symbol = Kernel.SLICE_COPIES[])
-    if occursin("_sliced_", str)
+    if kernel_direct(str)
+        return Kernel.matmul_direct(kernel_string_to_function(kernel_base(str)))
+    elseif occursin("_sliced_", str)
         return Kernel.matmul_sliced(kernel_string_to_function(kernel_base(str)), kernel_slices(str); copies)
     elseif str == "singlestage"
         return Kernel.matmul_singlestage
