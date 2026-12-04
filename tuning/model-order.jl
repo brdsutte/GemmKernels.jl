@@ -493,7 +493,8 @@ end
 """
     ordered_candidates(name, extents; kernels, split_k_values, indexing_values, edge_values,
                        permute_values = ["none"], swizzles, gpu = ada_6000,
-                       layouts_per_structure = 4, limit = 200_000, valid = nothing)
+                       layouts_per_structure = 4, limit = 200_000, valid = nothing,
+                       op_shapes = WMMA_SHAPES)
 
 The configurations of a contraction in increasing order of estimated time, as NamedTuples with
 the fields of the tuner's configurations (tuning/wmma-contraction.jl). Every valid structural
@@ -501,13 +502,18 @@ part (block shape, warps, operator shape, kernel, split-K, edge, indexing) and p
 operands (`permute_values`, as far as permute_options allows them) is combined with its
 `layouts_per_structure` best layouts and every swizzle. `valid(config)`, if given, is an extra
 validity check (the tuner passes its pre-check). At most `limit` configurations are returned.
+`op_shapes` are the tensor-core operator shapes (M, N, K) to combine: WMMA's by default, and
+mma.sync's (16, 8, 16) and (16, 8, 8) where the tuner searches the operator too. The estimate
+does not distinguish operators (it has no term for them), so a structure's operators come
+together in the order; their fragments count in the validity and the register estimate.
 """
+const WMMA_SHAPES = ((16, 16, 16), (8, 32, 16), (32, 8, 16))
 function ordered_candidates(name, extents; kernels, split_k_values, indexing_values = ["default"],
                             edge_values = ["pad"], permute_values = ["none"],
                             swizzles = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8", "horizontal-16",
                                         "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"],
                             gpu::GPUInfo = ada_6000, layouts_per_structure = 4, limit = 200_000,
-                            valid = nothing, with_estimates = false)
+                            valid = nothing, with_estimates = false, op_shapes = WMMA_SHAPES)
     p = Problem(name, extents)
     perms_M = collect(permutations_of(p.Mmodes))
     perms_N = collect(permutations_of(p.Nmodes))
@@ -521,7 +527,7 @@ function ordered_candidates(name, extents; kernels, split_k_values, indexing_val
     work = Tuple{Structure, String, Vector{Int}}[]
     traits = Dict(k => KernelTraits(k) for k in kernels)
     for BM in 2 .^ (3:9), BN in 2 .^ (3:9), BK in 2 .^ (3:7), WM in 2 .^ (0:3), WN in 2 .^ (0:3),
-        (OPM, OPN, OPK) in ((16, 16, 16), (8, 32, 16), (32, 8, 16)),
+        (OPM, OPN, OPK) in op_shapes,
         kernel in kernels, split_k in split_k_values, indexing in indexing_values, edge in edge_values
 
         s = Structure(BM, BN, BK, WM, WN, OPM, OPN, OPK, kernel, split_k, indexing, edge, traits[kernel])

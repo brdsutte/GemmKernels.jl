@@ -106,6 +106,30 @@ const KERNEL_STRINGS = vcat(BASE_KERNEL_STRINGS,
                                                         TUNE_SLICED == "singlestage" ? ["singlestage"] : String[])
                                               for n in (2, 4)])
 
+# The tensor-core operator shapes (OP_M, OP_N, OP_K) the search combines (GK_OPERATORS, 4 December
+# 2026): WMMA's (16 x 16 x 16, 8 x 32 x 16, 32 x 8 x 16; "wmma"), mma.sync's 16 x 8 x 16 ("mma")
+# and 16 x 8 x 8 ("mma8"; Operator.MMAOp, sm_75 and later). The shape implies the operator:
+# (16, 8, K) is MMAOp, every other one WMMAOp (operator_of). Default: wmma,mma,mma8 on sm_75
+# (p25: phase 3 kept mma.sync for 23 of 48 TCs on an RTX 2080 Ti, 6 of them 16 x 8 x 8), wmma,mma
+# on sm_80 and later (RTX 4070: 18 of 48, 16 x 8 x 8 once), wmma before sm_75. As a search
+# dimension rather than a phase-3 choice, the operator is explored with the shapes it suits: it
+# changes registers, fragments and shared memory (TC15 on the RTX 2080 Ti: one block per SM or
+# two). The cost model has no term for the operator, so a structure's operators come together
+# in its order.
+const OPERATOR_SHAPE_SETS = Dict("wmma" => [(16, 16, 16), (8, 32, 16), (32, 8, 16)],
+                                 "mma" => [(16, 8, 16)], "mma8" => [(16, 8, 8)])
+const OPERATORS = String.(split(get(ENV, "GK_OPERATORS",
+    !CUDA.functional() ? "wmma" :
+    CUDA.capability(device()) >= v"8.0" ? "wmma,mma" :
+    CUDA.capability(device()) >= v"7.5" ? "wmma,mma,mma8" : "wmma"), ','))
+all(in(keys(OPERATOR_SHAPE_SETS)), OPERATORS) ||
+    error("GK_OPERATORS: unknown operator in $(join(OPERATORS, ',')) (wmma, mma, mma8)")
+const OP_SHAPES = Tuple(vcat((OPERATOR_SHAPE_SETS[o] for o in OPERATORS)...))
+operator_of(OP_M, OP_N) = (OP_M, OP_N) == (16, 8) ? "mma" : "wmma"
+# a configuration's operator: its OPERATOR (phase 3 records it), else what its shape implies
+operator_of(config) = hasproperty(config, :OPERATOR) && !ismissing(config.OPERATOR) && !isempty(config.OPERATOR) ?
+    config.OPERATOR : operator_of(config.OP_M, config.OP_N)
+
 # The slices of a kernel string (1 if not sliced), and the kernel it slices
 kernel_slices(str) = ModelOrder.slices(str)
 kernel_base(str) = ModelOrder.base_kernel(str)
@@ -331,7 +355,7 @@ function model_order(problem)
             problem.name, [problem.extents...];
             kernels = KERNEL_STRINGS, split_k_values = split_k_values(problem),
             indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES,
-            permute_values = permute_values(problem), swizzles = SWIZZLES,
+            permute_values = permute_values(problem), swizzles = SWIZZLES, op_shapes = OP_SHAPES,
             gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
         @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
         # the tuner adds configurations to its table by position
@@ -358,7 +382,7 @@ const REFINE = get(ENV, "GK_REFINE", "0") == "1"
 const REFINE_QUEUE = Dict{String, Vector{Any}}()
 const REFINE_SEEN = Dict{String, Set{UInt}}()
 const NEIGHBOUR_WARPS = [(wm, wn) for wm in 2 .^ (0:3) for wn in 2 .^ (0:3)]
-const NEIGHBOUR_OPS = ((16, 16, 16), (8, 32, 16), (32, 8, 16))
+const NEIGHBOUR_OPS = OP_SHAPES
 function refine!(problem, row)
     REFINE || return 0
     keys = Tuple(Symbol.(names(create_configs())))
@@ -482,7 +506,7 @@ function random_config_iterator(problem)
         2 .^ (3:7),
         2 .^ (0:3),
         2 .^ (0:3),
-        [(16, 16, 16), (8, 32, 16), (32, 8, 16)],
+        collect(OP_SHAPES),
         KERNEL_STRINGS,
         split_k_values(problem),
         INDEXING_VALUES,
@@ -668,7 +692,10 @@ function precheck_config(config; max_shmem)
         pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
         pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
     end
-    shmem = max(4 * BLOCK_M * BLOCK_N ÷ slices,
+    # mma.sync pads row-major C and D by 8 elements per row (Operator.shared_cd_padding)
+    pad_d = operator_of(OP_M, OP_N) == "mma" && hasproperty(config, :is_D_col_major) && !config.is_D_col_major ?
+            8 * BLOCK_M : 0
+    shmem = max(4 * (BLOCK_M * BLOCK_N ÷ slices + pad_d),
                 stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
     shmem > max_shmem && return rejected
 
@@ -709,7 +736,7 @@ function repr_row(row)
     # details
     print(io, " ($(row.BLOCK_M)×$(row.BLOCK_N)×$(row.BLOCK_K) block")
     print(io, ", $(row.WARPS_M)×$(row.WARPS_N) warp")
-    print(io, ", $(row.OP_M)×$(row.OP_N)×$(row.OP_K) $(hasproperty(row, :OPERATOR) && row.OPERATOR == "mma" ? "mma " : "")operator")
+    print(io, ", $(row.OP_M)×$(row.OP_N)×$(row.OP_K) $(operator_of(row) == "mma" ? "mma " : "")operator")
     print(io, ", $(row.PERM_M)×$(row.PERM_N)×$(row.PERM_K) layout")
     if row.is_A_col_major || row.is_B_col_major || row.is_D_col_major
         print(io, ", ")
@@ -765,9 +792,9 @@ function create_params(row)
     # per configuration (ALPHA); without that column, GK_ALPHA's (see ALPHA_PLACEMENT)
     ALPHA = hasproperty(row, :ALPHA) ? row.ALPHA : nothing
 
-    # the tensor-core operator ("wmma", or "mma": Operator.MMAOp); configurations from before
-    # that dimension have no OPERATOR column
-    OPERATOR = hasproperty(row, :OPERATOR) ? row.OPERATOR : "wmma"
+    # the tensor-core operator ("wmma", or "mma": Operator.MMAOp): the OPERATOR column where
+    # there is one (phase 3), else what the operator shape implies (see OP_SHAPES)
+    OPERATOR = operator_of(row)
 
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,

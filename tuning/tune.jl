@@ -934,7 +934,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              as_namedtuple(config)...,
                              ALPHA = v.alpha,
                              COPIES = v.copies,
-                             OPERATOR = get(config, :OPERATOR, "wmma"))
+                             OPERATOR = operator_of(config))
         end
     end
 
