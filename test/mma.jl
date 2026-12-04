@@ -17,7 +17,15 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         @test (x -> x + 1).(frag).x == (2f0, 3f0, 4f0, 5f0)
         op = Operator.MMAOp{16, 8, 16, Float16, Float32}
         @test Operator.shape(op) == (M = 16, N = 8, K = 16)
-        @test Operator.fragtype_a(op, Layout.Padded{Layout.UnsafeAlignedRowMajor{Float16}, 8}) == MMA.Fragment{MMA.MatrixA, Float16, 8}
+        @test Operator.fragtype_a(op, Layout.Padded{Layout.UnsafeAlignedRowMajor{Float16}, 8}) == MMA.Fragment{MMA.MatrixA, MMA.Half2, 4}
+        @test Operator.fragtype_b(op, Layout.Padded{Layout.UnsafeAlignedColMajor{Float16}, 8}) == MMA.Fragment{MMA.MatrixB, MMA.Half2, 2}
+        # A and B hold pairs of halves (one register each); broadcasting applies to every half
+        h2(x, y) = (VecElement(Float16(x)), VecElement(Float16(y)))
+        afrag = MMA.Fragment{MMA.MatrixA, MMA.Half2, 4}((h2(1, 2), h2(3, 4), h2(5, 6), h2(7, 8)))
+        scaled = (x -> x * Float16(2)).(afrag)
+        @test scaled isa MMA.Fragment{MMA.MatrixA, MMA.Half2, 4}
+        @test [v.value for p in scaled.x for v in p] == Float16[2, 4, 6, 8, 10, 12, 14, 16]
+        @test [v.value for p in (Float16(1) .+ afrag).x for v in p] == Float16[2, 3, 4, 5, 6, 7, 8, 9]
         @test Operator.fragtype_accum(op, Layout.Zero{Float32}) == MMA.Fragment{MMA.Accumulator, Float32, 4}
         @test Configs.operator_type("mma", 16, 8, 16, Float16, Float32) == op
         @test_throws GemmKernels.ConfigError Configs.operator_type("mma", 16, 16, 16, Float16, Float32)

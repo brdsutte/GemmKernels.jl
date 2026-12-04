@@ -57,11 +57,18 @@ struct Accumulator <: FragmentUse end
     MMA.Fragment{U, T, N}
 
 A thread's part of a warp's A (`U = MatrixA`), B (`MatrixB`) or C/D (`Accumulator`): `N`
-elements of type `T`, for `Config{16, 8, 16}`: A 8 (the four 8 × 8 matrices rows 0-7/8-15 ×
-columns 0-7/8-15, two each: row lane ÷ 4, columns 2 (lane % 4) and the next), B 4 (the 8 × 8
-matrices k 0-7 and 8-15, two each: k = 2 (lane % 4) and the next, n = lane ÷ 4), C/D 4 ((g, 2t),
-(g, 2t + 1), (g + 8, 2t), (g + 8, 2t + 1) with g = lane ÷ 4, t = lane % 4). Broadcasting a
-function over a fragment applies it to every element, as for `WMMA.Fragment`.
+elements of type `T`, for `Config{16, 8, 16}`:
+- A: 4 pairs of Float16 (`T = Half2`), one per 8 × 8 matrix (rows 0-7/8-15 × columns 0-7/8-15):
+  row lane ÷ 4, columns 2 (lane % 4) and the next;
+- B: 2 pairs (`Half2`), the 8 × 8 matrices k 0-7 and 8-15: k = 2 (lane % 4) and the next,
+  n = lane ÷ 4;
+- C/D: 4 elements, (g, 2t), (g, 2t + 1), (g + 8, 2t), (g + 8, 2t + 1) with g = lane ÷ 4,
+  t = lane % 4.
+A and B keep each pair in one 32-bit register, as `ldmatrix` loads it and `mma` takes it: held
+as separate Float16 values, LLVM repacked them with shifts and byte permutes before every `mma`
+(about 1.9 times the integer instructions in TCCG TC12's main loop, p18). Broadcasting a function
+over a fragment applies it to every element, the halves of a pair included, as for
+`WMMA.Fragment`.
 """
 struct Fragment{U <: FragmentUse, T, N}
     x::NTuple{N, T}
@@ -82,10 +89,17 @@ Base.axes(frag::Fragment) = axes(frag.x)
 @inline find_first_fragment(args::Tuple) = find_first_fragment(args[1], Base.tail(args))
 @inline find_first_fragment(a::Fragment, tail) = a
 @inline find_first_fragment(::Any, tail) = find_first_fragment(tail)
+const Half2 = NTuple{2, VecElement{Float16}}
+# f on one element; on a pair of halves (A and B), on each half
+@inline half(x::NTuple{2, VecElement}, j) = x[j].value
+@inline half(x, j) = x
+@inline elementwise(f, args...) = any(a -> a isa NTuple{2, VecElement}, args) ?
+    (VecElement(f(map(a -> half(a, 1), args)...)), VecElement(f(map(a -> half(a, 2), args)...))) :
+    f(args...)
 @inline function Base.copy(bc::Broadcast.Broadcasted{FragmentBroadcastStyle})
     frag = find_first_fragment(bc.args)
     N = length(frag.x)
-    x = ntuple(i -> bc.f(map(arg -> get_index(arg, i), bc.args)...), Val(N))
+    x = ntuple(i -> elementwise(bc.f, map(arg -> get_index(arg, i), bc.args)...), Val(N))
     return Fragment{fragment_use(frag), eltype(x), N}(x)
 end
 fragment_use(::Fragment{U}) where {U} = U
@@ -115,14 +129,9 @@ for (name, n) in (("x4", 4), ("x2", 2)), trans in ("", ".trans")
     @eval @inline $f(p::SharedPtr{T}) where {T} = ccall($intr, llvmcall, $ret, (SharedPtr{T},), p)
 end
 
-const Half2 = NTuple{2, VecElement{Float16}}
 @inline half2(x::UInt32) = Base.llvmcall("%r = bitcast i32 %0 to <2 x half>\nret <2 x half> %r", Half2, Tuple{UInt32}, x)
-@inline pair(x::NTuple{N, Float16}, i) where {N} = (VecElement(x[2i - 1]), VecElement(x[2i]))
-@inline unpack(r::LLVMStruct4{UInt32}) =
-    (h = (half2(r.x1), half2(r.x2), half2(r.x3), half2(r.x4));
-     ntuple(i -> h[(i + 1) ÷ 2][2 - i % 2].value, Val(8)))
-@inline unpack(r::LLVMStruct2{UInt32}) =
-    (h = (half2(r.x1), half2(r.x2)); ntuple(i -> h[(i + 1) ÷ 2][2 - i % 2].value, Val(4)))
+@inline unpack(r::LLVMStruct4{UInt32}) = (half2(r.x1), half2(r.x2), half2(r.x3), half2(r.x4))
+@inline unpack(r::LLVMStruct2{UInt32}) = (half2(r.x1), half2(r.x2))
 
 # --------------------
 # Loads, stores, MMAs
@@ -146,7 +155,7 @@ a column-major A, whose rows of 8 elements run along M).
     else
         ldmatrix_x4(element(addr, stride, 8 * (q % 2) + r, 8 * (q ÷ 2), L))
     end
-    return Fragment{MatrixA, Float16, 8}(unpack(x))
+    return Fragment{MatrixA, Half2, 4}(unpack(x))
 end
 
 """
@@ -162,7 +171,7 @@ a row-major B, whose rows of 8 elements run along N).
     else
         ldmatrix_x2_trans(element(addr, stride, 8 * q + r, 0, L))
     end
-    return Fragment{MatrixB, Float16, 4}(unpack(x))
+    return Fragment{MatrixB, Half2, 2}(unpack(x))
 end
 
 # the (row, col) of a thread's accumulator elements
@@ -211,21 +220,21 @@ end
 
 D = A ⋅ B + C for the warp's fragments.
 """
-@inline function mma(a::Fragment{MatrixA, Float16, 8}, b::Fragment{MatrixB, Float16, 4},
+@inline function mma(a::Fragment{MatrixA, Half2, 4}, b::Fragment{MatrixB, Half2, 2},
                      c::Fragment{Accumulator, Float32, 4}, ::Type{Config{16, 8, 16, Float32}})
     if compute_capability() >= sv"8.0"
         d = ccall("llvm.nvvm.mma.m16n8k16.row.col.f32.f32", llvmcall, LLVMStruct4{Float32},
                   (Half2, Half2, Half2, Half2, Half2, Half2, Float32, Float32, Float32, Float32),
-                  pair(a.x, 1), pair(a.x, 2), pair(a.x, 3), pair(a.x, 4), pair(b.x, 1), pair(b.x, 2),
+                  a.x[1], a.x[2], a.x[3], a.x[4], b.x[1], b.x[2],
                   c.x[1], c.x[2], c.x[3], c.x[4])
     else
         # K 0-7 (A's matrices 1 and 2, B's 1), then K 8-15 (A's 3 and 4, B's 2)
         d = ccall("llvm.nvvm.mma.m16n8k8.row.col.f32.f32", llvmcall, LLVMStruct4{Float32},
                   (Half2, Half2, Half2, Float32, Float32, Float32, Float32),
-                  pair(a.x, 1), pair(a.x, 2), pair(b.x, 1), c.x[1], c.x[2], c.x[3], c.x[4])
+                  a.x[1], a.x[2], b.x[1], c.x[1], c.x[2], c.x[3], c.x[4])
         d = ccall("llvm.nvvm.mma.m16n8k8.row.col.f32.f32", llvmcall, LLVMStruct4{Float32},
                   (Half2, Half2, Half2, Float32, Float32, Float32, Float32),
-                  pair(a.x, 3), pair(a.x, 4), pair(b.x, 2), d.x1, d.x2, d.x3, d.x4)
+                  a.x[3], a.x[4], b.x[2], d.x1, d.x2, d.x3, d.x4)
     end
     return Fragment{Accumulator, Float32, 4}((d.x1, d.x2, d.x3, d.x4))
 end
