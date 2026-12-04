@@ -199,10 +199,10 @@ slice_count(::MatmulSinglestageSliced{SLICES}) where {SLICES} = SLICES
 
 # The copy tiles of C and D for slice s (columns s W to (s + 1) W - 1 of the block tile, W =
 # block_shape.N / SLICES) that the warp copies, and whether the caller must skip those outside
-# the slice. With copies = :slice (the default, SLICE_COPIES), the copies iterate over the
+# the slice. With copies = :slice (an option, see SLICE_COPIES), the copies iterate over the
 # slice only, in warp tiles of as many elements as mem_cd_warp, laid out within the slice as
-# mem_cd_warp is within the block tile (adjacent_elements). With :block, or where such a tile
-# doesn't fit the slice, they iterate over the copy tiles of the whole block tile, as the
+# mem_cd_warp is within the block tile (adjacent_elements). With :block (the default), or where
+# such a tile doesn't fit the slice, they iterate over the copy tiles of the whole block tile, as the
 # unsliced kernels do, and skip those outside the slice (a thread tile lies wholly in one
 # slice, as the slice width is a multiple of its width): (SLICES - 1) / SLICES of the
 # iterations do nothing. For TCCG TC9 (K = 72, so the epilogue weighs heavily), the skipped
@@ -231,8 +231,14 @@ end
     return :(Tile((M = $m, N = $w)))
 end
 
-# the copy scheme of new sliced kernels (see slice_copy_tiles): :slice or :block
-const SLICE_COPIES = Ref(:slice)
+# the copy scheme of new sliced kernels (see slice_copy_tiles): :block (the default) or :slice.
+# Re-timing the p12 sweep's best configurations of all 48 TCCG contractions with both (p16,
+# 4 December 2026): over the slice was not faster on the whole (geometric mean -0.8% on the RTX
+# 2080 Ti, -0.3% on the RTX 4070, over the TCs whose best kernel is sliced), 3-7% faster for
+# TC36, TC42, TC45 and TC48, but 10% slower for TC11 and 37% for TC41 on the RTX 2080 Ti, and
+# only 0.9% faster for TC9, whose epilogue was nonetheless 25% fewer instructions. So :block
+# stays the default.
+const SLICE_COPIES = Ref(:block)
 
 function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Config, a, b, c, d,
                                                    transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,

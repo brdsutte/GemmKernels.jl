@@ -35,9 +35,9 @@ end
         @test Kernel.matmul_singlestage_sliced(4) isa Kernel.MatmulSinglestageSliced{4}
         @test_throws ArgumentError Kernel.matmul_singlestage_sliced(3)
         @test_throws ArgumentError Kernel.matmul_singlestage_sliced(0)
-        # the copies of C and D: over the slice only (the default) or over the whole block tile
-        @test Kernel.matmul_singlestage_sliced(4) isa Kernel.MatmulSinglestageSliced{4, :slice}
-        @test Kernel.matmul_singlestage_sliced(4; copies = :block) isa Kernel.MatmulSinglestageSliced{4, :block}
+        # the copies of C and D: over the whole block tile (the default) or over the slice only
+        @test Kernel.matmul_singlestage_sliced(4) isa Kernel.MatmulSinglestageSliced{4, :block}
+        @test Kernel.matmul_singlestage_sliced(4; copies = :slice) isa Kernel.MatmulSinglestageSliced{4, :slice}
         @test Kernel.matmul_sliced(Kernel.matmul_pipelined, 2; copies = :block) isa Kernel.MatmulSliced{typeof(Kernel.matmul_pipelined), 2, :block}
         @test_throws ArgumentError Kernel.matmul_singlestage_sliced(4; copies = :rows)
     end

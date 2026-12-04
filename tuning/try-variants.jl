@@ -222,11 +222,11 @@ const WORKER_CODE = quote
         VARIANT[] = nothing
         # the sliced kernels' copies of C and D (set = copies), for the kernel create_params creates
         copies = isdefined(GemmKernels.Kernel, :SLICE_COPIES)
-        copies && (GemmKernels.Kernel.SLICE_COPIES[] = Symbol(get(config, :COPIES, "slice")))
+        copies && (GemmKernels.Kernel.SLICE_COPIES[] = Symbol(get(config, :COPIES, "block")))
         params = try
             create_params(merge(config, (; SPLIT_K = split_k)))
         finally
-            copies && (GemmKernels.Kernel.SLICE_COPIES[] = :slice)
+            copies && (GemmKernels.Kernel.SLICE_COPIES[] = :block)
         end
         # a register limit (set = gap), for the compilation only
         isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = get(config, :MAXREGS, nothing))

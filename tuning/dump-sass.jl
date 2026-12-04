@@ -41,7 +41,7 @@ function dump(problem, config, prefix; fuse = false, copies = nothing)
     params = try
         create_params(config)
     finally
-        GemmKernels.Kernel.SLICE_COPIES[] = :slice
+        GemmKernels.Kernel.SLICE_COPIES[] = :block
     end
     args = try
         GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = fuse
