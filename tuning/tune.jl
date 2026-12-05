@@ -200,6 +200,9 @@ const TC_CPU_CONTENTION = get(ENV, "GK_TC_CPU_CONTENTION", "0") == "1"
 # (a compilation worker is replaced during a problem once it has compiled this many
 # configurations in it and has grown beyond GK_COMPILE_WORKER_MAX_RSS)
 const RECYCLE_MIN_JOBS = parse(Int, get(ENV, "GK_RECYCLE_MIN_JOBS", "20"))
+# the measurement worker's heap capped per problem (see limit_heap; GK_MEASUREMENT_HEAP_PER_PROBLEM=0
+# leaves it at its heap-size hint, as before 5 December 2026)
+const MEASUREMENT_HEAP_PER_PROBLEM = get(ENV, "GK_MEASUREMENT_HEAP_PER_PROBLEM", "1") == "1"
 
 # the resident memory of a process on this machine, in bytes (0 if it is gone)
 function proc_rss(pid)
@@ -661,6 +664,47 @@ end
 
 # The resident memory of this process, in bytes: compilation workers serve several problems in
 # turn, and are replaced between problems once their memory has grown too much.
+# On the measurement worker, at the start of every problem: collect the garbage (the previous
+# problem's data among it), and bound its memory during the problem at its size then (with this
+# problem's data and reference) plus `margin`. Julia collects garbage according to its own heap:
+# memory allocated outside it (by CUDA, for the host) makes it collect too seldom, and it only
+# starts to collect seriously near its heap-size hint (three times the largest problem, as the
+# worker serves all of them). In p30 on hydor it grew by up to 9 GB within one TC. The heap is
+# capped at what is alive plus `margin` too (a soft cap: Julia collects more often near it).
+# Returns the live heap and the resident set after collecting.
+const MEMORY_BOUND = Ref(0)
+const MEMORY_BOUND_MARGIN = Ref(0)
+function collect_garbage()
+    GC.gc(true)
+    try
+        ccall(:malloc_trim, Cint, (Csize_t,), 0)    # (glibc: return the freed memory)
+    catch
+    end
+end
+function limit_heap(margin)
+    collect_garbage()
+    live = Base.gc_live_bytes()
+    ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), UInt64(live + margin))
+    rss = worker_rss()
+    MEMORY_BOUND[] = rss + margin
+    MEMORY_BOUND_MARGIN[] = margin
+    return live, rss
+end
+# measure_config, after which the garbage is collected when the worker grew beyond its bound
+# (outside the measurement); when that does not bring it back, the bound moves up (no
+# collecting after every configuration)
+function measure_config_bounded(args...; kwargs...)
+    try
+        return measure_config(args...; kwargs...)
+    finally
+        if MEMORY_BOUND[] > 0 && worker_rss() > MEMORY_BOUND[]
+            collect_garbage()
+            rss = worker_rss()
+            rss > MEMORY_BOUND[] && (MEMORY_BOUND[] = rss + MEMORY_BOUND_MARGIN[])
+        end
+    end
+end
+
 function worker_rss()
     try
         for line in eachline("/proc/self/status")
@@ -1538,6 +1582,8 @@ function main()
     # measurements) once its memory (resident set) grew beyond GK_MEASUREMENT_WORKER_MAX_RSS
     # MiB (default: its heap target plus 1000, at least 5000). Never
     # replaced before (5 December 2026): on hydor, after 30 TCs of p26, it was at 20 GB.
+    # the most the measurement worker grew during a problem so far (after limit_heap)
+    measurement_growth_seen = Ref(0)
     measurement_worker_max_rss = parse(Int, get(ENV, "GK_MEASUREMENT_WORKER_MAX_RSS",
         string(max(5000, measurement_cpu_mem_target ÷ 2^20 + 1000)))) * 2^20
 
@@ -1770,6 +1816,28 @@ function main()
                     measurement_worker[] = nothing
                 end
             end
+            # the measurement worker's heap capped at what this problem needs (see limit_heap):
+            # its expected size during the problem, for the compilation workers' memory below
+            measurement_peak = nothing
+            measurement_start_rss = nothing
+            measurement_peak_rss = Ref(0)
+            if measurement_worker[] !== nothing && MEASUREMENT_HEAP_PER_PROBLEM
+                heap_margin = max(2^30, sizeof(problem))
+                try
+                    r = remotecall_until(limit_heap, measurement_worker[], heap_margin; timeout=120)
+                    if r !== nothing
+                        m_live, m_rss = r[2]
+                        measurement_start_rss = m_rss
+                        # how much it grew during the problems before (with this bound), if more
+                        measurement_peak = m_rss + max(heap_margin, round(Int, 1.25 * measurement_growth_seen[]))
+                        println(" - measurement worker: $(Base.format_bytes(m_rss)), of which $(Base.format_bytes(m_live)) " *
+                                "alive; bounded at $(Base.format_bytes(m_rss + heap_margin)), expected to reach " *
+                                "$(Base.format_bytes(measurement_peak))")
+                    end
+                catch err
+                    @warn "Could not cap the measurement worker's heap: $(sprint(Base.showerror, err))"
+                end
+            end
             # the cost model's permutation times (PERMUTE): measured on the GPU, before the
             # problem's clock starts (see ModelOrder.MEASURED_PERMUTE)
             if STRATEGY == "model" && measurement_worker[] !== nothing && permute_values(problem) != ["none"] &&
@@ -1840,9 +1908,13 @@ function main()
             kept_rss = Int[m for (w, m) in zip(pool_before, rss) if w in compile_pool]
             per_worker = max(round(Int, 1.1 * compile_worker_max_rss), maximum(kept_rss; init = 0))
             max_spares = max(1, compile_workers ÷ 8)
-            # (and the measurement worker may grow up to the size at which it is replaced)
+            # (and the measurement worker grows during the problem: up to its expected size when its
+            # memory is bounded per problem, and it was seen to grow during an earlier problem;
+            # else, for the first problem, up to the size at which it is replaced)
             m_pid = measurement_worker[] === nothing ? nothing : worker_ospid(measurement_worker[])
-            measurement_growth = m_pid === nothing ? 0 : max(0, measurement_worker_max_rss - proc_rss(m_pid))
+            m_expected = measurement_growth_seen[] > 0 ? measurement_peak : nothing
+            measurement_growth = m_pid === nothing ? 0 :
+                max(0, something(m_expected, measurement_worker_max_rss) - proc_rss(m_pid))
             memory_budget = min(memory_available() - MEMORY_RESERVE, MEMORY_LIMIT - own_memory() - measurement_growth) +
                             sum(kept_rss; init = 0) - max_spares * compile_worker_cpu_mem_target
             max_workers_memory_now = max(1, floor(Int, memory_budget / per_worker))
@@ -2309,7 +2381,7 @@ function main()
                                 # 1.3x of each other for configurations within 10% of the best)
                                 FILTER == "events" && (max_time = min(max_time, FILTER_FACTOR * best_event_time[]))
                                 measuring, (status, measurements, result, times, event_time, clocks) = @something(
-                                    remotecall_until(measure_config, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all",
+                                    remotecall_until(measure_config_bounded, worker, problem, NamedTuple(config), max_time, FILTER, VERIFY == "all",
                                                      reference_results[problem], ref_clock),
                                     error("Time-out measuring configuration")
                                 )
@@ -2441,6 +2513,9 @@ function main()
                             t_memory = time()
                             avail = memory_available()
                             own = own_memory()
+                            m_pid_now = measurement_worker[] === nothing ? nothing : worker_ospid(measurement_worker[])
+                            m_pid_now === nothing ||
+                                (measurement_peak_rss[] = max(measurement_peak_rss[], proc_rss(m_pid_now)))
                             excess = max(MEMORY_RESERVE - avail, own - MEMORY_LIMIT)
                             if excess > 0 && memory_shrink[] == 0 && active_compile_tasks[] > 1
                                 n = min(active_compile_tasks[] - 1, cld(excess, compile_worker_max_rss))
@@ -2701,6 +2776,14 @@ function main()
                 empty!(compile_pool)
             end
 
+            # how much the measurement worker grew during the problem (see limit_heap)
+            measurement_growth_mib = NaN
+            if measurement_start_rss !== nothing && measurement_peak_rss[] > 0
+                growth = max(0, measurement_peak_rss[] - measurement_start_rss)
+                measurement_growth_seen[] = max(measurement_growth_seen[], growth)
+                measurement_growth_mib = growth / 2^20
+            end
+
             # the time accounting (see above), one line per problem
             tc_times_header = join(["problem_idx", "name", "time_limit", "excluded",
                     "excluded_worker_startup", "model_ranking", "first_measured_after", "swept",
@@ -2710,7 +2793,7 @@ function main()
                     "measurement_workers_started_before", "measurement_workers_started_during",
                     "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
                     "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
-                    "compile_workers_recycled_in_place", "own_memory_mib"], ",")
+                    "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib"], ",")
             # (resuming on the CSV of an older tuner, with other columns: that one is moved aside)
             if isfile(tc_times_path) && readline(tc_times_path) != tc_times_header
                 mv(tc_times_path, "$(tc_times_path).other-columns"; force = true)
@@ -2729,7 +2812,8 @@ function main()
                     num_measurement_workers_started - num_measurement_workers_started_before,
                     compile_workers_stopped_for_memory[], rd(measurement_worker_rss),
                     rd(worker_rss() / 2^20), nominal_compile_workers, rd(tc_clock[] - time_spent_for_problem),
-                    compile_workers_recycled[], compile_workers_recycled_in_place[], rd(own_memory() / 2^20)], ","))
+                    compile_workers_recycled[], compile_workers_recycled_in_place[], rd(own_memory() / 2^20),
+                    rd(measurement_growth_mib)], ","))
             end
             println(" - excluded from the problem's time: $(prettytime(excluded_time)); first measurement " *
                     "after $(prettytime(first_measured[])) of its time (see $(basename(tc_times_path)))")
