@@ -178,6 +178,52 @@ const MAX_COMPILE_WORKERS = parse(Int, get(ENV, "GK_COMPILE_WORKERS", string(max
 const MEMORY_RESERVE = round(Int, 2^30 * parse(Float64, get(ENV, "GK_MEMORY_RESERVE",
     string(max(4, 0.1 * Sys.total_memory() / 2^30)))))
 
+# The memory all of the tuner's processes together may use (GK_MEMORY_LIMIT: GiB, or a
+# percentage of the memory; default 50%), so that the machine stays usable for others: fewer
+# compilation workers at the start of a problem, and workers stopped during a problem, rather
+# than more. (The time a problem lacks workers is made up for: see TC_MAX_EXTENSION.)
+const MEMORY_LIMIT = let v = strip(get(ENV, "GK_MEMORY_LIMIT", "50%"))
+    endswith(v, "%") ? round(Int, Sys.total_memory() * parse(Float64, chop(v)) / 100) :
+                       round(Int, 2^30 * parse(Float64, v))
+end
+
+# A problem's time limit counts compilation work, not just time: its clock runs at the rate of
+# the compilation workers it has, relative to the number it would have without memory limits
+# (GK_COMPILE_WORKERS, at most one per configuration left). With all of them, that is the time
+# itself, as before; with fewer (the memory limits, workers stopped or being replaced), the
+# problem lasts longer, so that it never gets less compilation work than without limits. At
+# most TC_MAX_EXTENSION times its time limit, though (GK_TC_MAX_EXTENSION, default 3).
+# GK_TC_CPU_CONTENTION=1 also makes up for the time the workers waited for a CPU because
+# others used them (/proc/<pid>/schedstat).
+const TC_MAX_EXTENSION = parse(Float64, get(ENV, "GK_TC_MAX_EXTENSION", "3"))
+const TC_CPU_CONTENTION = get(ENV, "GK_TC_CPU_CONTENTION", "0") == "1"
+# (a compilation worker is replaced during a problem once it has compiled this many
+# configurations in it and has grown beyond GK_COMPILE_WORKER_MAX_RSS)
+const RECYCLE_MIN_JOBS = parse(Int, get(ENV, "GK_RECYCLE_MIN_JOBS", "20"))
+
+# the resident memory of a process on this machine, in bytes (0 if it is gone)
+function proc_rss(pid)
+    try
+        for line in eachline("/proc/$pid/status")
+            startswith(line, "VmRSS:") && return 1024 * parse(Int, split(line)[2])
+        end
+    catch
+    end
+    return 0
+end
+# the seconds a process's main thread was ready to run but waited for a CPU
+function proc_run_delay(pid)
+    try
+        return parse(Int, split(read("/proc/$pid/schedstat", String))[2]) / 1e9
+    catch
+        return 0.0
+    end
+end
+worker_ospid(w) = try Distributed.worker_from_id(w).config.ospid catch; nothing end
+# the memory of all of the tuner's processes: this one and its workers
+own_memory() = proc_rss(getpid()) +
+    sum(w -> (pid = worker_ospid(w); pid === nothing ? 0 : proc_rss(pid)), filter(!=(1), workers()); init = 0)
+
 # the memory available now (MemAvailable), plus what the ZFS ARC cache can give back
 function memory_available()
     avail = nothing
@@ -1104,9 +1150,10 @@ function main()
     nvml_dev = NVML.Device(uuid(cuda_dev); mig)
 
     # Determine out available memory
-    cpu_memory_available = memory_available()
-    println("Memory: $(Base.format_bytes(cpu_memory_available)) available of $(Base.format_bytes(Sys.total_memory())); " *
-            "$(Base.format_bytes(MEMORY_RESERVE)) always left to others (GK_MEMORY_RESERVE)")
+    cpu_memory_available = min(memory_available(), MEMORY_LIMIT - own_memory())
+    println("Memory: $(Base.format_bytes(memory_available())) available of $(Base.format_bytes(Sys.total_memory())); " *
+            "the tuner's processes use at most $(Base.format_bytes(MEMORY_LIMIT)) (GK_MEMORY_LIMIT), and leave " *
+            "$(Base.format_bytes(MEMORY_RESERVE)) to others (GK_MEMORY_RESERVE)")
 
     gpu_memory_available = NVML.memory_info(nvml_dev).free
     memory_margin = 0.9
@@ -1443,14 +1490,18 @@ function main()
     measurement_gpu_mem_target = maximum(p -> sizeof(p) + extra_gpu_memory(p), problems) + measurement_gpu_headroom
     measurement_cpu_mem_target = max(3*maximum(sizeof, problems), measurement_heap_min)
     measurement_worker = Ref{Any}(nothing)
-    # the measurement worker serves all problems, and every kernel it measures stays loaded in
-    # it: it is replaced between problems once its memory (resident set) grew beyond
-    # GK_MEASUREMENT_WORKER_MAX_RSS MiB (default: twice its heap target, at least 8000). Never
+    # the measurement worker serves all problems, and keeps the code Julia compiled for every
+    # configuration it measured (each one has types of its own): it is replaced
+    # between problems (not during one: a second process on the GPU could disturb the
+    # measurements) once its memory (resident set) grew beyond GK_MEASUREMENT_WORKER_MAX_RSS
+    # MiB (default: its heap target plus 1000, at least 5000). Never
     # replaced before (5 December 2026): on hydor, after 30 TCs of p26, it was at 20 GB.
     measurement_worker_max_rss = parse(Int, get(ENV, "GK_MEASUREMENT_WORKER_MAX_RSS",
-        string(max(8000, 2 * measurement_cpu_mem_target ÷ 2^20)))) * 2^20
+        string(max(5000, measurement_cpu_mem_target ÷ 2^20 + 1000)))) * 2^20
 
-    # Time accounting: every problem gets the same sweeping time, whether it comes first or not.
+    # Time accounting: every problem gets the same sweeping time, whether it comes first or not
+    # (on the problem's clock since 5 December 2026: see TC_MAX_EXTENSION), and a resumed
+    # problem only the rest of it.
     # Its clock starts once its workers are ready and its data is prepared: starting and warming
     # up workers (only needed for the first problem, or to replace workers), allocating the data
     # and loading the reference, and checkpointing do not count. Before, the first problem paid
@@ -1471,7 +1522,12 @@ function main()
     # worker) is replaced between problems. GK_KEEP_COMPILE_WORKERS=0 starts new ones for every
     # problem, as before (but before the problem's clock starts).
     keep_compile_workers = get(ENV, "GK_KEEP_COMPILE_WORKERS", "1") == "1"
-    compile_worker_max_rss = parse(Int, get(ENV, "GK_COMPILE_WORKER_MAX_RSS", "2500")) * 2^20
+    # (a compilation worker grows with every configuration it compiles: Julia keeps the code it
+    # compiled for the configuration's types. Workers are also replaced during a problem, once
+    # above this size: the new one starts and warms up while the old one goes on compiling, as
+    # long as memory allows (at most one in eight workers at a time), else the old one stops
+    # first. Default 2000 since 5 December 2026, 2500 before, and only between problems.)
+    compile_worker_max_rss = parse(Int, get(ENV, "GK_COMPILE_WORKER_MAX_RSS", "2000")) * 2^20
     compile_worker_cpu_mem_target = 1500*2^20  # reasonable size of the heap
     compile_worker_cpu_mem_limit = 2500*2^20   # compilation headroom
     compile_pool = Int[]
@@ -1540,6 +1596,13 @@ function main()
         # Determine time we already spent on this problem on previous runs.
         time_spent_for_problem = maximum(configs.found_after; init=0)
         println(" - already spent $time_spent_for_problem seconds on this problem in previous runs")
+        # (before 5 December 2026, a resumed problem got its whole time limit again). The last
+        # result comes a little before the limit (the configurations still being compiled then
+        # are stopped): within a minute (or a tenth) of the limit, it counts as reached.
+        if time_spent_for_problem >= time_limits[problem] - min(60, 0.1 * time_limits[problem])
+            println("   its time limit ($(prettytime(time_limits[problem]))) was reached then")
+            continue
+        end
 
         num_compilation_workers_started = 0
         num_measurement_workers_started = 0
@@ -1732,16 +1795,26 @@ function main()
             setdiff!(compile_pool, too_big)
             # the memory as it is now (what others use, and what the workers kept use, may have
             # grown since the start): the workers kept count as theirs, each worker as much as
-            # the largest kept one, and MEMORY_RESERVE stays free
+            # the largest kept one (at least a tenth above the size at which it is replaced),
+            # room is left for the replacements started during the problem, MEMORY_RESERVE stays
+            # free, and all of the tuner's processes together stay within MEMORY_LIMIT
             kept_rss = Int[m for (w, m) in zip(pool_before, rss) if w in compile_pool]
-            per_worker = max(compile_worker_cpu_mem_limit, maximum(kept_rss; init = 0))
-            memory_budget = memory_available() - MEMORY_RESERVE + sum(kept_rss; init = 0)
+            per_worker = max(round(Int, 1.1 * compile_worker_max_rss), maximum(kept_rss; init = 0))
+            max_spares = max(1, compile_workers ÷ 8)
+            memory_budget = min(memory_available() - MEMORY_RESERVE, MEMORY_LIMIT - own_memory()) +
+                            sum(kept_rss; init = 0) - max_spares * compile_worker_cpu_mem_target
             max_workers_memory_now = max(1, floor(Int, memory_budget / per_worker))
             if max_workers_memory_now < compile_workers
                 println(" - memory now: $(Base.format_bytes(max(0, memory_budget))) for compilation workers of " *
                         "$(Base.format_bytes(per_worker)): $max_workers_memory_now instead of $compile_workers")
                 compile_workers = max_workers_memory_now
             end
+            max_spares = max(1, compile_workers ÷ 8)
+            # the number of compilation workers the problem's clock is relative to
+            nominal_compile_workers = min(MAX_COMPILE_WORKERS, njobs + 1)
+            compile_workers < nominal_compile_workers &&
+                println(" - $compile_workers of $nominal_compile_workers compilation workers: the problem's clock runs " *
+                        "at $(round(100 * compile_workers / nominal_compile_workers; digits = 1))% of the time")
             if length(compile_pool) > compile_workers
                 kept = [w for w in pool_before if w in compile_pool]   # in kept_rss's order
                 excess = kept[sortperm(kept_rss; rev = true)[1:length(kept) - compile_workers]]
@@ -1849,6 +1922,46 @@ function main()
             memory_shrink = Ref(0)
             active_compile_tasks = Ref(0)
             compile_workers_stopped_for_memory = Ref(0)
+            # each compilation task's worker (nothing while it has none, or is starting one),
+            # for the problem's clock (see TC_MAX_EXTENSION), which counts compilation work
+            slot_worker = Any[s <= length(compile_pool) ? compile_pool[s] : nothing for s in 1:compile_workers]
+            tc_clock = Ref(Float64(time_spent_for_problem))
+            tc_clock_t = Ref(sweep_start)
+            tc_clock_rate = Ref(1.0)
+            run_delays = Dict{Int,Float64}()
+            function advance_tc_clock()
+                t = time()
+                dt = t - tc_clock_t[]
+                dt < 1 && return
+                tc_clock_t[] = t
+                working = 0.0
+                for w in slot_worker
+                    w === nothing && continue
+                    if TC_CPU_CONTENTION
+                        # less the time it waited for a CPU
+                        pid = worker_ospid(w)
+                        delay = pid === nothing ? 0.0 : proc_run_delay(pid)
+                        previous = get(run_delays, w, delay)
+                        run_delays[w] = delay
+                        working += clamp(1 - (delay - previous) / dt, 0, 1)
+                    else
+                        working += 1
+                    end
+                end
+                tc_clock_rate[] = min(working, nominal_compile_workers) / nominal_compile_workers
+                tc_clock[] += dt * tc_clock_rate[]
+            end
+            # the problem's clock now, as configurations' found_after (seconds of the problem's
+            # clock since 5 December 2026: the same as the time, with all compilation workers)
+            clock_now() = tc_clock[] + (time() - tc_clock_t[]) * tc_clock_rate[]
+            time_up() = tc_clock[] > time_limits[problem] ||
+                        time_spent_for_problem + time() - sweep_start > TC_MAX_EXTENSION * time_limits[problem]
+            # compilation workers replaced during the problem (see compile_worker_max_rss): next
+            # to the old one, or after stopping it (no memory for both)
+            spares_running = Ref(0)
+            worker_jobs = Dict{Int,Int}()   # configurations per worker in this problem
+            compile_workers_recycled = Ref(0)
+            compile_workers_recycled_in_place = Ref(0)
             # the time to the first measured configuration (success or slow), from the clock's start
             first_measured = Ref(NaN)
             # each compilation task's worker when it ends (kept for the next problem)
@@ -1878,7 +1991,7 @@ function main()
                                     put!(initial_jobs, i)
                                 else
                                     all_configs[i, :status] = prechecked
-                                    all_configs[i, :found_after] = time_spent_for_problem + time() - sweep_start
+                                    all_configs[i, :found_after] = clock_now()
                                     push!(results, ("master (pre-check)", i))
                                 end
                             end
@@ -1898,14 +2011,83 @@ function main()
                     errormonitor(@async begin
                         # a worker kept from the previous problems, if there is one
                         worker = slot <= length(compile_pool) ? compile_pool[slot] : nothing
+                        # its replacement, starting and warming up (see compile_worker_max_rss)
+                        spare = nothing
+                        function start_spare!()
+                            spares_running[] += 1
+                            spare = @async try
+                                w = add_compile_worker(1)[1]
+                                try
+                                    _, w_status = @something(
+                                        remotecall_until(prepare_problem, w, problem, true; timeout=COMPILE_TIME_LIMIT),
+                                        error("time-out"))
+                                    w_status == "success" || error(w_status)
+                                    warm_up(w, problem, warm_config === nothing ? get_warmup_configs() : [warm_config];
+                                            measure = false)
+                                    w
+                                catch
+                                    remove_worker(w)
+                                    rethrow()
+                                end
+                            catch err
+                                @warn "Failed to start a replacement for compilation worker $worker: $(sprint(Base.showerror, err))"
+                                nothing
+                            end
+                        end
+                        # a replacement that is ready takes over
+                        function take_spare!()
+                            (spare === nothing || !istaskdone(spare)) && return
+                            new = fetch(spare)
+                            spare = nothing
+                            spares_running[] -= 1
+                            new === nothing && return
+                            worker === nothing || remove_worker(worker)
+                            worker = new
+                            slot_worker[slot] = worker
+                            compile_workers_recycled[] += 1
+                        end
+                        # a replacement no longer wanted: removed (once started)
+                        function drop_spare!()
+                            spare === nothing && return
+                            t = spare
+                            spare = nothing
+                            errormonitor(@async begin
+                                new = fetch(t)
+                                spares_running[] -= 1
+                                new === nothing || remove_worker(new)
+                            end)
+                        end
                         active_compile_tasks[] += 1
                         while isopen(initial_jobs)
                             if memory_shrink[] > 0 && active_compile_tasks[] > 1
                                 memory_shrink[] -= 1
                                 compile_workers_stopped_for_memory[] += 1
+                                drop_spare!()
                                 worker === nothing || remove_worker(worker)
                                 worker = nothing
+                                slot_worker[slot] = nothing
                                 break
+                            end
+                            # replace the worker once it has grown too much: next to it (one in
+                            # eight tasks at a time, while memory allows), else after stopping it
+                            take_spare!()
+                            if worker !== nothing && spare === nothing && !stopping[]
+                                pid = worker_ospid(worker)
+                                # (after GK_RECYCLE_MIN_JOBS configurations, default 20: never
+                                # over and over again)
+                                if pid !== nothing && get(worker_jobs, worker, 0) >= RECYCLE_MIN_JOBS &&
+                                   proc_rss(pid) > compile_worker_max_rss
+                                    if min(memory_available() - MEMORY_RESERVE, MEMORY_LIMIT - own_memory()) >
+                                       2 * compile_worker_cpu_mem_target
+                                        spares_running[] < max_spares && start_spare!()
+                                        # (else its turn comes later; it goes on meanwhile)
+                                    else
+                                        remove_worker(worker)
+                                        worker = nothing
+                                        slot_worker[slot] = nothing
+                                        compile_workers_recycled_in_place[] += 1
+                                    end
+                                end
                             end
                             # keep track of the time spend on the master, and on the workers
                             master_t0 = time()
@@ -1932,6 +2114,7 @@ function main()
                                     startup = @elapsed begin
                                         worker = add_compile_worker(1)[1]
                                     end
+                                    slot_worker[slot] = worker
                                     worker_elapsed += note_time(compilation_times_worker, :startup, startup)
                                 catch err
                                     # give up for this problem
@@ -1944,6 +2127,7 @@ function main()
                             # (starting a worker takes a while: the problem's time may be up now)
                             stopping[] && break
 
+                            worker === nothing || (worker_jobs[worker] = get(worker_jobs, worker, 0) + 1)
                             status = try
                                 # prepare
                                 worker === nothing || (busy[worker] = time())
@@ -1975,6 +2159,7 @@ function main()
                                 end
                                 remove_worker(worker)
                                 worker = nothing
+                                slot_worker[slot] = nothing
                                 wait_t1 = time(); note_time(compilation_times_master, :wait_for_removing_crashed_worker, wait_t1 - wait_t0); wait_t0 = wait_t1
                             finally
                                 if config.status == "promising"
@@ -1989,7 +2174,7 @@ function main()
                                     end
                                 elseif config.status != "pending"
                                     wait_t0 = time()
-                                    config.found_after = time_spent_for_problem + time() - sweep_start
+                                    config.found_after = clock_now()
                                     push!(results, (worker, i))
                                     wait_t1 = time(); note_time(compilation_times_master, :wait_for_push_results, wait_t1 - wait_t0); wait_t0 = wait_t1
                                 end
@@ -2000,8 +2185,12 @@ function main()
                                 compilation_time_worker += worker_elapsed
                             end
                         end
+                        # a replacement that is ready by now is kept instead
+                        take_spare!()
+                        drop_spare!()
                         # kept for the next problem
                         final_compile_workers[slot] = worker
+                        slot_worker[slot] = nothing
                         active_compile_tasks[] -= 1
                     end)
                 end
@@ -2138,7 +2327,7 @@ function main()
                             finally
                                 busy_worker === nothing || delete!(busy, busy_worker)
                                 if config.status != "promising"
-                                    config.found_after = time_spent_for_problem + time() - sweep_start
+                                    config.found_after = clock_now()
                                     push!(results, (worker, i))
                                     config.status in ("success", "slow") && isnan(first_measured[]) &&
                                         (first_measured[] = time() - sweep_start)
@@ -2172,7 +2361,7 @@ function main()
                             # are decided but not yet processed when the sweep stops (a checkpoint
                             # saves them) then still carry the time they were found, not -Inf
                             isfinite(config.found_after) ||
-                                (config.found_after = time_spent_for_problem + time() - sweep_start)
+                                (config.found_after = clock_now())
                             push!(new_configs, config)
                             nfinished += 1
 
@@ -2205,17 +2394,19 @@ function main()
                             end
                         end
 
-                        # leave MEMORY_RESERVE to the machine's other users
+                        # leave MEMORY_RESERVE to the machine's other users, and use at most MEMORY_LIMIT
                         if time() - t_memory > 10
                             t_memory = time()
                             avail = memory_available()
-                            if avail < MEMORY_RESERVE && memory_shrink[] == 0 && active_compile_tasks[] > 1
-                                n = min(active_compile_tasks[] - 1,
-                                        cld(MEMORY_RESERVE - avail, compile_worker_cpu_mem_limit))
+                            own = own_memory()
+                            excess = max(MEMORY_RESERVE - avail, own - MEMORY_LIMIT)
+                            if excess > 0 && memory_shrink[] == 0 && active_compile_tasks[] > 1
+                                n = min(active_compile_tasks[] - 1, cld(excess, compile_worker_max_rss))
                                 memory_shrink[] = n
-                                @warn "Only $(Base.format_bytes(avail)) of memory available (GK_MEMORY_RESERVE: $(Base.format_bytes(MEMORY_RESERVE))): stopping $n of the $(active_compile_tasks[]) compilation workers"
+                                @warn "Memory: $(Base.format_bytes(avail)) available (GK_MEMORY_RESERVE: $(Base.format_bytes(MEMORY_RESERVE))), $(Base.format_bytes(own)) used by the tuner (GK_MEMORY_LIMIT: $(Base.format_bytes(MEMORY_LIMIT))): stopping $n of the $(active_compile_tasks[]) compilation workers"
                             end
                         end
+                        advance_tc_clock()
 
                         # update the progress bar
                         function showvalues()
@@ -2226,7 +2417,8 @@ function main()
                             push!(vals, ("problem", "$(problem) [$problem_idx/$(length(problems))]"))
                             push!(vals, ("sweep for problem started at", Dates.format(sweep_start_date, "yyyy-mm-dd HH:MM:SS")))
                             push!(vals, ("sweep has been running for", "$((now() - sweep_start_date) / Second(1)) s"))
-                            push!(vals, ("sweeping until at most", Dates.format(sweep_start_date + Second(trunc(time_limits[problem])), "yyyy-mm-dd HH:MM:SS")))
+                            push!(vals, ("problem's clock", "$(round(tc_clock[]; digits = 1)) of $(time_limits[problem]) s, " *
+                                         "with $(count(!isnothing, slot_worker)) of $nominal_compile_workers compilation workers"))
                             push!(vals, ("current coverage", "$current_count / $total_count ($(round(100 * current_count / total_count; sigdigits=4))%)"))
                             total_workers = compile_workers + measurement_workers
                             push!(vals, ("workers", "$(length(workers())) / $(total_workers)"))
@@ -2364,7 +2556,7 @@ function main()
                         stop_reason = if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
                             finish!(p)
                             "found a configuration that beats the baseline (GK_TARGET=$TARGET)"
-                        elseif (time() - sweep_start) > time_limits[problem] &&
+                        elseif time_up() &&
                                (PATIENCE === nothing || time() - last_gain[] > PATIENCE.window ||
                                 time() - sweep_start > PATIENCE.max)
                             # (not ProgressMeter's default "Aborted before all tasks were
@@ -2381,7 +2573,8 @@ function main()
                             stopping[] = true
                             close(initial_jobs, EOFError())
                             close(promising_jobs, EOFError())
-                            println(" - $stop_reason after $(prettytime(stop_t0[] - sweep_start)); " *
+                            println(" - $stop_reason after $(prettytime(stop_t0[] - sweep_start)) " *
+                                    "($(prettytime(tc_clock[] - time_spent_for_problem)) on the problem's clock); " *
                                     "$(length(busy)) workers still busy")
                             while !isempty(busy) && time() - stop_t0[] < stop_grace
                                 sleep(0.1)
@@ -2402,12 +2595,12 @@ function main()
                         end
 
                         # still improving past the time limit (GK_PATIENCE): note it once
-                        if !extended[] && (time() - sweep_start) > time_limits[problem]
+                        if !extended[] && time_up()
                             extended[] = true
                             println(" - still improving at the time limit: continuing (GK_PATIENCE)")
                         end
                         # check the time limit again in 5 s, or right when it is reached
-                        sleep(clamp(time_limits[problem] - (time() - sweep_start), 0.1, 5))
+                        sleep(clamp(time_limits[problem] - tc_clock[], 1, 5))
                     end
 
                     # Print a summary
@@ -2476,7 +2669,8 @@ function main()
                     "compile_workers_replaced_for_memory", "compile_workers_rss_median_mib",
                     "measurement_workers_started_before", "measurement_workers_started_during",
                     "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
-                    "main_rss_mib"], ","))
+                    "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
+                    "compile_workers_recycled_in_place", "own_memory_mib"], ","))
                 rd(x) = round(x; digits = 2)
                 println(io, join(Any[problem_idx, problem.name, rd(time_limits[problem]), rd(excluded_time),
                     rd(startup_time), rd(t_model), rd(first_measured[]), rd(swept), rd(stop_latency),
@@ -2487,7 +2681,8 @@ function main()
                     num_measurement_workers_started_before,
                     num_measurement_workers_started - num_measurement_workers_started_before,
                     compile_workers_stopped_for_memory[], rd(measurement_worker_rss),
-                    rd(worker_rss() / 2^20)], ","))
+                    rd(worker_rss() / 2^20), nominal_compile_workers, rd(tc_clock[] - time_spent_for_problem),
+                    compile_workers_recycled[], compile_workers_recycled_in_place[], rd(own_memory() / 2^20)], ","))
             end
             println(" - excluded from the problem's time: $(prettytime(excluded_time)); first measurement " *
                     "after $(prettytime(first_measured[])) of its time (see $(basename(tc_times_path)))")
