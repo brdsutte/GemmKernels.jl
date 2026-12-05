@@ -1290,20 +1290,62 @@ function main()
         Arrow.write("configs.arrow", df)
         mv(old_config_path, "$(old_config_path).old")
     end
-    ## results of earlier runs become stale when GemmKernels changes: e.g. a configuration
-    ## that failed because of a since-fixed bug would never be tried again. Remember the
-    ## code version (the module build id changes whenever GemmKernels or a dependency is
-    ## recompiled), and start a new sweep when it differs, unless GK_KEEP_CONFIGS=1.
+    ## A sweep either restarts or resumes (GK_SWEEP), when there are results already:
+    ##  - restart: from scratch, as if nothing had been swept: the earlier results (and the
+    ##    tc-times CSV and best-configs.bin that came from them) are moved aside, never deleted,
+    ##    and every problem gets its whole time limit;
+    ##  - resume: on the results already there. The time a problem already had (its latest
+    ##    found_after) counts against the time limit given now: with the same limit, an
+    ##    interrupted sweep continues (finished problems are skipped); with a larger one, every
+    ##    problem gets the difference on top. GK_RESUME_FROM=<configs.arrow> first copies an
+    ##    earlier sweep's results into the new file (GK_CONFIGS), which must not exist yet: an
+    ##    extended sweep next to the original.
+    ## Without results there is nothing to resume, and a sweep simply starts. With results but
+    ## without GK_SWEEP, the tuner stops (before 5 December 2026, it resumed, and every problem
+    ## got its whole time limit again). GK_PLOT_ONLY=1 resumes.
+    ## Results of earlier runs can be stale when GemmKernels changes: e.g. a configuration that
+    ## failed because of a since-fixed bug would never be tried again. The code version (the
+    ## module build id changes whenever GemmKernels or a dependency is recompiled) is
+    ## remembered, and resuming on results of another version needs GK_KEEP_CONFIGS=1 too.
     code_version = string(Base.module_build_id(GemmKernels))
     version_path = "$(config_path).version"
-    if isfile(config_path) && get(ENV, "GK_KEEP_CONFIGS", "0") != "1" &&
-       (!isfile(version_path) || readchomp(version_path) != code_version)
-        stale_path = "$(config_path).stale-$(Dates.format(now(), "yyyymmddHHMM"))"
-        @warn "$config_path was produced by another version of GemmKernels; moving it to $stale_path and starting a new sweep (set GK_KEEP_CONFIGS=1 to keep it)"
-        mv(config_path, stale_path)
-        # the best configurations benchmarked for the plots came from those results too
-        best_path = joinpath(@__DIR__, "best-configs.bin")
-        isfile(best_path) && mv(best_path, "$(best_path).stale-$(Dates.format(now(), "yyyymmddHHMM"))")
+    tc_times_path = replace(config_path, r"\.arrow$" => "") * "-tc-times.csv"
+    sweep_mode = lowercase(strip(get(ENV, "GK_SWEEP", "")))
+    get(ENV, "GK_PLOT_ONLY", "0") == "1" && isempty(sweep_mode) && (sweep_mode = "resume")
+    sweep_mode in ("", "restart", "resume") || error("GK_SWEEP must be restart or resume, not $sweep_mode")
+    resume_from = strip(get(ENV, "GK_RESUME_FROM", ""))
+    if !isempty(resume_from)
+        sweep_mode == "resume" || error("GK_RESUME_FROM needs GK_SWEEP=resume")
+        isfile(resume_from) || error("GK_RESUME_FROM: $resume_from not found")
+        isfile(config_path) && error("GK_RESUME_FROM copies $resume_from into $config_path, which exists already: " *
+                                     "choose another GK_CONFIGS")
+        stored = isfile("$(resume_from).version") ? readchomp("$(resume_from).version") : "unknown"
+        stored == code_version || get(ENV, "GK_KEEP_CONFIGS", "0") == "1" ||
+            error("$resume_from was produced by another version of GemmKernels ($stored, now $code_version): " *
+                  "set GK_KEEP_CONFIGS=1 to resume on it anyway")
+        cp(resume_from, config_path)
+        isfile("$(resume_from).version") ? cp("$(resume_from).version", version_path; force = true) :
+                                           rm(version_path; force = true)
+        println("Resuming on a copy of $resume_from")
+    end
+    if isfile(config_path)
+        if sweep_mode == "restart"
+            stamp = Dates.format(now(), "yyyymmddHHMMSS")
+            for f in (config_path, version_path, tc_times_path, joinpath(@__DIR__, "best-configs.bin"))
+                isfile(f) || continue
+                mv(f, "$f.before-restart-$stamp")
+                println("Restarting from scratch: moved $f to $f.before-restart-$stamp")
+            end
+        elseif sweep_mode == "resume"
+            stored = isfile(version_path) ? readchomp(version_path) : "unknown"
+            stored == code_version || get(ENV, "GK_KEEP_CONFIGS", "0") == "1" ||
+                error("$config_path was produced by another version of GemmKernels ($stored, now $code_version): " *
+                      "set GK_KEEP_CONFIGS=1 to resume on it anyway, or GK_SWEEP=restart")
+            println("Resuming on $config_path: every problem gets what is left of its time limit")
+        else
+            error("$config_path holds the results of an earlier sweep: set GK_SWEEP=restart to start from scratch " *
+                  "(it is moved aside), or GK_SWEEP=resume to build on it (each problem gets what is left of its time limit)")
+        end
     end
     write(version_path, code_version)
     ## load the new format
@@ -1513,7 +1555,6 @@ function main()
     # order; compare-orders.jl used to add it). The excluded times are logged, and written per
     # problem to <configs>-tc-times.csv, with the time to the first measurement and the time
     # it took to stop.
-    tc_times_path = replace(config_path, r"\.arrow$" => "") * "-tc-times.csv"
 
     # The compilation workers serve all problems (GK_KEEP_COMPILE_WORKERS=1, the default), as
     # the measurement worker does: before, every problem started its own, which took over a
@@ -2660,9 +2701,7 @@ function main()
             end
 
             # the time accounting (see above), one line per problem
-            new_file = !isfile(tc_times_path)
-            open(tc_times_path, "a") do io
-                new_file && println(io, join(["problem_idx", "name", "time_limit", "excluded",
+            tc_times_header = join(["problem_idx", "name", "time_limit", "excluded",
                     "excluded_worker_startup", "model_ranking", "first_measured_after", "swept",
                     "stop_latency", "workers_stopped", "not_measured", "compile_workers",
                     "compile_workers_started_before", "compile_workers_started_during",
@@ -2670,7 +2709,14 @@ function main()
                     "measurement_workers_started_before", "measurement_workers_started_during",
                     "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
                     "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
-                    "compile_workers_recycled_in_place", "own_memory_mib"], ","))
+                    "compile_workers_recycled_in_place", "own_memory_mib"], ",")
+            # (resuming on the CSV of an older tuner, with other columns: that one is moved aside)
+            if isfile(tc_times_path) && readline(tc_times_path) != tc_times_header
+                mv(tc_times_path, "$(tc_times_path).other-columns"; force = true)
+            end
+            new_file = !isfile(tc_times_path)
+            open(tc_times_path, "a") do io
+                new_file && println(io, tc_times_header)
                 rd(x) = round(x; digits = 2)
                 println(io, join(Any[problem_idx, problem.name, rd(time_limits[problem]), rd(excluded_time),
                     rd(startup_time), rd(t_model), rd(first_measured[]), rd(swept), rd(stop_latency),
