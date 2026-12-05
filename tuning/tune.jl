@@ -1796,18 +1796,16 @@ function main()
                 cpu_mem_target = compile_worker_cpu_mem_target
                 cpu_mem_limit = compile_worker_cpu_mem_limit
 
-                max_workers_cpu_mem = floor(Int, problem_cpu_memory_available / cpu_mem_limit)
+                # (the memory is accounted for below, as it is at the start of the problem: until
+                # 5 December 2026 here, from the memory at the start of the tuner, at 2500 MiB per
+                # worker, less 10% and 5000 MiB, which left 6 of hydor's 8 workers within half
+                # of its memory, while 6 used 14.9 GB, all of the tuner included)
                 max_workers_cpu_threads = MAX_COMPILE_WORKERS
                 max_workers_njobs = njobs+1
 
-                max_workers = min(
-                    max_workers_cpu_mem,
-                    max_workers_cpu_threads,
-                    max_workers_njobs
-                )
+                max_workers = max(1, min(max_workers_cpu_threads, max_workers_njobs))
 
                 println(" - max # of compilation workers: $max_workers")
-                println("   limit determined by CPU memory: $max_workers_cpu_mem")
                 println("   limit determined by #CPU threads (GK_COMPILE_WORKERS): $max_workers_cpu_threads")
                 println("   limit determined by #jobs: $max_workers_njobs")
 
@@ -1842,7 +1840,10 @@ function main()
             kept_rss = Int[m for (w, m) in zip(pool_before, rss) if w in compile_pool]
             per_worker = max(round(Int, 1.1 * compile_worker_max_rss), maximum(kept_rss; init = 0))
             max_spares = max(1, compile_workers ÷ 8)
-            memory_budget = min(memory_available() - MEMORY_RESERVE, MEMORY_LIMIT - own_memory()) +
+            # (and the measurement worker may grow up to the size at which it is replaced)
+            m_pid = measurement_worker[] === nothing ? nothing : worker_ospid(measurement_worker[])
+            measurement_growth = m_pid === nothing ? 0 : max(0, measurement_worker_max_rss - proc_rss(m_pid))
+            memory_budget = min(memory_available() - MEMORY_RESERVE, MEMORY_LIMIT - own_memory() - measurement_growth) +
                             sum(kept_rss; init = 0) - max_spares * compile_worker_cpu_mem_target
             max_workers_memory_now = max(1, floor(Int, memory_budget / per_worker))
             if max_workers_memory_now < compile_workers
