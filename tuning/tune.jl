@@ -2690,7 +2690,8 @@ function main()
 
                             push!(vals, ("problem", "$(problem) [$problem_idx/$(length(problems))]"))
                             push!(vals, ("sweep for problem started at", Dates.format(sweep_start_date, "yyyy-mm-dd HH:MM:SS")))
-                            push!(vals, ("sweep has been running for", "$((now() - sweep_start_date) / Second(1)) s"))
+                            push!(vals, ("sweep has been running for", "$((now() - sweep_start_date) / Second(1)) s" *
+                                         (time_spent_for_problem > 0 ? " on top of $(round(time_spent_for_problem; digits = 1)) s in earlier runs" : "")))
                             push!(vals, ("problem's clock", "$(round(tc_clock[]; digits = 1)) of $(time_limits[problem]) s, " *
                                          "with $(count(!isnothing, slot_worker)) of $nominal_compile_workers compilation workers"))
                             push!(vals, ("current coverage", "$current_count / $total_count ($(round(100 * current_count / total_count; sigdigits=4))%)"))
