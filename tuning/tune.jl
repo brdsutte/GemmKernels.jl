@@ -299,6 +299,14 @@ function invalid_entries(df)
     return bad
 end
 
+# whether a row of the results holds the placeholders of an invalid entry (see invalid_entries):
+# such a row is no configuration, and must never be prepared, refined or chosen (on ripper, on
+# 6 December 2026, a row whose status a measurement set after the repair was refined, and its
+# neighbours, with kernel "invalid", failed to prepare)
+placeholder_row(row) = row.status == "invalid_entry" ||
+    any(c -> (v = row[c]; (v isa AbstractString && v == "invalid") || (v isa AbstractVector && isempty(v))),
+        names(row))
+
 # the memory available now (MemAvailable), plus what the ZFS ARC cache can give back
 function memory_available()
     avail = nothing
@@ -1572,6 +1580,13 @@ function main()
         mv(temp_path, config_path; force=true)
     end
 
+    # Rows with the placeholders of invalid entries are no configurations (see placeholder_row)
+    invalid_rows = [placeholder_row(r) for r in eachrow(all_configs)]
+    if any(invalid_rows)
+        @warn "Deleting $(count(invalid_rows)) rows with the placeholders of invalid entries (see invalid_entries)"
+        deleteat!(all_configs, invalid_rows)
+    end
+
     # Give configurations that ran into an unknown error another chance
     # (note that we don't retry them within a run)
     @info "Deleting configurations that ran into an unknown error..."
@@ -2635,6 +2650,9 @@ function main()
                                 (config.found_after = clock_now())
                             push!(new_configs, config)
                             nfinished += 1
+
+                            # (a row repaired since its job started: no configuration, see placeholder_row)
+                            placeholder_row(config) && (config.status = "invalid_entry")
 
                             # Update configuration
                             if config.status == "success"
