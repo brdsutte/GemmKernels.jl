@@ -197,6 +197,10 @@ end
 # others used them (/proc/<pid>/schedstat).
 const TC_MAX_EXTENSION = parse(Float64, get(ENV, "GK_TC_MAX_EXTENSION", "3"))
 const TC_CPU_CONTENTION = get(ENV, "GK_TC_CPU_CONTENTION", "0") == "1"
+# a diagnostic: more checks of the results table for invalid entries (see check_table)
+const CHECK_TABLE = get(ENV, "GK_CHECK_TABLE", "0") == "1"
+const CHECK_TABLE_EVERY = parse(Float64, get(ENV, "GK_CHECK_TABLE_EVERY", "5"))
+const CHECK_TABLE_WINDOW = parse(Float64, get(ENV, "GK_CHECK_TABLE_WINDOW", "180"))
 # (a compilation worker is replaced during a problem once it has compiled this many
 # configurations in it and has grown beyond GK_COMPILE_WORKER_MAX_RSS)
 const RECYCLE_MIN_JOBS = parse(Int, get(ENV, "GK_RECYCLE_MIN_JOBS", "20"))
@@ -1539,6 +1543,53 @@ function main()
         # (GK_SEED_CONFIGS); unknown for older results
         all_configs.source = String[]
     end
+    # Where a row of the results comes from, for the log of invalid entries: loaded from disk
+    # (loaded_rows, set once the loaded table is cleaned up), added by an earlier problem of this
+    # run, or by the current problem (from problem_first_row on; warm start rows come first)
+    loaded_rows = Ref(0)
+    problem_first_row = Ref(typemax(Int))
+    row_origin(i) = i <= loaded_rows[] ? "loaded from disk" :
+                    i < problem_first_row[] ? "added by an earlier problem of this run" :
+                    "added by this problem, its row $(i - problem_first_row[] + 1)"
+    # the garbage collector's work so far (to tell whether a collection, and which kind, came
+    # between a clean check and one that finds invalid entries)
+    function table_context()
+        g = Base.gc_num()
+        "$(nrow(all_configs) - problem_first_row[] + 1 > 0 ? nrow(all_configs) - problem_first_row[] + 1 : 0) rows added by this problem; " *
+        "GC: $(g.pause) collections, $(g.full_sweep) full, $(round(Int, Base.gc_live_bytes() / 2^20)) MiB live"
+    end
+
+    # GK_CHECK_TABLE=1 (a diagnostic, off by default): the results table is checked for invalid
+    # entries (see invalid_entries) at more moments than the checkpoints, to find when entries
+    # turn invalid (on ripper, on 6 December 2026, between the end of the cost model's ranking
+    # and the first checkpoint 30 s later): before and after the cost model's ranking, and while
+    # rows are added and results come in, at most every GK_CHECK_TABLE_EVERY seconds (default 5)
+    # during the first GK_CHECK_TABLE_WINDOW seconds of each problem (default 180). The checks only
+    # read the table (the checkpoints repair it) and log to <configs>.invalid.log: a line per
+    # check, with the invalid entries the check found that the previous one had not. Their time
+    # is not counted on the problem's clock (see check_excluded).
+    check_last = Ref(-Inf)
+    check_start = Ref(-Inf)
+    check_known = Set{Tuple{String, Int, UInt}}()
+    function check_table(where; force = false)
+        CHECK_TABLE || return 0.0
+        t = time()
+        force || (t - check_start[] <= CHECK_TABLE_WINDOW && t - check_last[] >= CHECK_TABLE_EVERY) || return 0.0
+        bad = invalid_entries(all_configs)
+        d = time() - t
+        check_last[] = time()
+        new = filter(b -> !((b[1], b[2], b[3]) in check_known), bad)
+        open("$(config_path).invalid.log", "a") do io
+            println(io, "$(Dates.now()) check $where: $(length(bad)) invalid entries ($(length(new)) new) in " *
+                        "$(nrow(all_configs)) rows, in $(round(d; digits = 2)) s ($(table_context()))")
+            for (name, i, ptr, why) in new
+                println(io, "   row $i ($(row_origin(i))), column $name: $why ($(repr(ptr)))")
+                push!(check_known, (name, i, ptr))
+            end
+        end
+        return time() - t
+    end
+
     function checkpoint()
         temp_path = "$(config_path).$(getpid())"
         # write a copy: Arrow.write yields to other tasks, and the sweep's tasks add rows and
@@ -1563,11 +1614,11 @@ function main()
                 all_configs[i, :status] = "invalid_entry"
             end
             open("$(config_path).invalid.log", "a") do io
-                println(io, "$(Dates.now()) checkpoint: $(length(bad)) invalid entries in $(nrow(snapshot)) rows")
+                println(io, "$(Dates.now()) checkpoint: $(length(bad)) invalid entries in $(nrow(snapshot)) rows ($(table_context()))")
                 # first what is wrong where, without touching anything else (on ripper, on
                 # 6 December 2026, logging the rest of the rows hung twice)
                 for (name, i, ptr, why) in bad
-                    println(io, "   row $i, column $name: $why ($(repr(ptr)))")
+                    println(io, "   row $i ($(row_origin(i))), column $name: $why ($(repr(ptr)))")
                 end
                 flush(io)
                 # then the rest of the rows: only the columns the check covers and passed (plain
@@ -1605,6 +1656,7 @@ function main()
     deleteat!(all_configs, in.(all_configs.status,
                                Ref([["unknown_error_during_prepare", "unknown_error_during_measure", "pending", "promising"];
                                     RETRY_STATUSSES])))
+    loaded_rows[] = nrow(all_configs)
 
     # Warm start (GK_WARM_START: earlier results files of the same GPU, separated by commas):
     # every problem starts with the best configurations those found for it (the best
@@ -2180,12 +2232,18 @@ function main()
             println(" - starting the clock after $(prettytime(excluded_time)) of preparations, " *
                     "of which $(prettytime(startup_time)) starting and warming up workers")
             first_new_row = nrow(all_configs) + 1
+            problem_first_row[] = first_new_row
+            # the time of GK_CHECK_TABLE's checks (see check_table), not counted on the clock
+            check_start[] = sweep_start
+            check_excluded = Ref(0.0)
+            check_excluded[] += check_table("at the problem's start, before the cost model's ranking"; force = true)
 
             # the cost model's order: computed now, within the problem's time
             t_model = 0.0
             if STRATEGY == "model"
                 candidates, t_model = model_order(problem)
                 println(" - cost model: ranked $(length(candidates)) configurations in $(round(t_model; digits = 1)) s, within the problem's time")
+                check_excluded[] += check_table("after the cost model's ranking ($(round(t_model; digits = 1)) s)"; force = true)
             end
 
             # Process jobs!
@@ -2221,7 +2279,7 @@ function main()
             # for the problem's clock (see TC_MAX_EXTENSION), which counts compilation work
             slot_worker = Any[s <= length(compile_pool) ? compile_pool[s] : nothing for s in 1:compile_workers]
             tc_clock = Ref(Float64(time_spent_for_problem))
-            tc_clock_t = Ref(sweep_start)
+            tc_clock_t = Ref(sweep_start + check_excluded[])
             tc_clock_rate = Ref(1.0)
             run_delays = Dict{Int,Float64}()
             function advance_tc_clock()
@@ -2250,7 +2308,13 @@ function main()
             # clock since 5 December 2026: the same as the time, with all compilation workers)
             clock_now() = tc_clock[] + (time() - tc_clock_t[]) * tc_clock_rate[]
             time_up() = tc_clock[] > time_limits[problem] ||
-                        time_spent_for_problem + time() - sweep_start > TC_MAX_EXTENSION * time_limits[problem]
+                        time_spent_for_problem + time() - sweep_start - check_excluded[] > TC_MAX_EXTENSION * time_limits[problem]
+            # a check of GK_CHECK_TABLE (see check_table), off the problem's clock
+            function check_off_clock(where)
+                d = check_table(where)
+                d > 0 && (tc_clock_t[] += d; check_excluded[] += d)
+                return
+            end
             # compilation workers replaced during the problem (see compile_worker_max_rss): next
             # to the old one, or after stopping it (no memory for both)
             spares_running = Ref(0)
@@ -2283,6 +2347,7 @@ function main()
                                 push!(seen_configs, h)
                                 push!(all_configs, (config..., "pending", Inf, -Inf, NaN, source))
                                 i = size(all_configs, 1)
+                                CHECK_TABLE && check_off_clock("after adding row $i ($(row_origin(i)), $source)")
                                 # reject what is certain to fail here, without a worker
                                 prechecked = precheck_config(config; max_shmem)
                                 if prechecked === nothing
@@ -2687,6 +2752,7 @@ function main()
                         # process results
                         if isready(results)
                             process_results()
+                            CHECK_TABLE && check_off_clock("after processing results")
 
                             # save results every minute
                             if time() - t_checkpoint > checkpoint_interval
@@ -2917,7 +2983,9 @@ function main()
                 end)
             end
 
-            swept = (isnan(stop_t0[]) ? time() : stop_t0[]) - sweep_start
+            # (less GK_CHECK_TABLE's checks)
+            swept = (isnan(stop_t0[]) ? time() : stop_t0[]) - sweep_start - check_excluded[]
+            CHECK_TABLE && println(" - GK_CHECK_TABLE: $(prettytime(check_excluded[])) of checks, not counted")
             stop_latency = isnan(stop_t0[]) ? NaN : time() - stop_t0[]
             isnan(stop_latency) || println(" - stopped $(prettytime(stop_latency)) after the time limit")
             new_rows = view(all_configs, first_new_row:nrow(all_configs), :status)
