@@ -24,7 +24,7 @@ names(original) == names(resumed) ||
     error("the two sweeps have different columns:\n $(names(original))\n $(names(resumed))")
 
 # the configurations as tune.jl tells them apart: every column but the results
-problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock"]), names(original)))
+problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock", "source"]), names(original)))
 key(row) = hash(((getproperty(row, col) for col in problem_cols)...,))
 
 filter!(r -> !(r.status in ("pending", "promising")), original)
