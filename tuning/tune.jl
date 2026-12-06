@@ -1468,6 +1468,45 @@ function main()
                                Ref([["unknown_error_during_prepare", "unknown_error_during_measure", "pending", "promising"];
                                     RETRY_STATUSSES])))
 
+    # Warm start (GK_WARM_START: earlier results files of the same GPU, separated by commas):
+    # every problem starts with the best configurations those found for it (the best
+    # GK_WARM_START_TOP, default 5, of each file, plus each file's best per operator), measured
+    # again, on the problem's clock, before the rest of the search (whose refinement then builds
+    # on them). Only configurations within the current search space (its kernels and operator
+    # shapes) are taken; rows of older tuners with other columns are left out.
+    warm_tables = DataFrame[]
+    for path in filter(!isempty, strip.(split(get(ENV, "GK_WARM_START", ""), ',')))
+        isfile(path) || error("GK_WARM_START: $path not found")
+        t = DataFrame(Arrow.Table(path))
+        push!(warm_tables, t)
+        println("Warm start: $(nrow(t)) configurations in $path")
+    end
+    warm_top = parse(Int, get(ENV, "GK_WARM_START_TOP", "5"))
+    warm_value(x) = x isa AbstractVector && !(x isa AbstractString) ? collect(x) : x
+    warm_time(x) = x isa AbstractVector ? minimum(x; init = Inf) : Float64(x)
+    function warm_configs(problem, cols)
+        picked = NamedTuple[]
+        for t in warm_tables
+            all(c -> String(c) in names(t), cols) || continue
+            rows = t[(t.name .== problem.name) .& (t.status .== "success"), :]
+            nrow(rows) == 0 && continue
+            order = sortperm(warm_time.(rows.time))
+            chosen = order[1:min(warm_top, end)]
+            operators = Set{String}()
+            for i in order
+                op = (rows.OP_M[i], rows.OP_N[i]) == (16, 8) ? "mma$(rows.OP_K[i])" : "wmma"
+                op in operators && continue
+                push!(operators, op)
+                i in chosen || push!(chosen, i)
+            end
+            for i in chosen
+                (rows.OP_M[i], rows.OP_N[i], rows.OP_K[i]) in OP_SHAPES && rows.kernel_str[i] in KERNEL_STRINGS || continue
+                push!(picked, NamedTuple{Tuple(cols)}(Tuple(warm_value(rows[i, c]) for c in cols)))
+            end
+        end
+        return picked
+    end
+
     # Find the best times so far
     @info "Determining best times found so far for each problem..."
     best_times = Dict()
@@ -1981,6 +2020,10 @@ function main()
             problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock"]), names(all_configs)))
             hash_config(config) = hash(((getproperty(config, col) for col in problem_cols)...,))
             seen_configs = Set(hash_config.(eachrow(configs)))
+            # the warm start's configurations (see warm_tables), those not seen before
+            warm = filter(c -> !(hash_config(c) in seen_configs), unique(hash_config, warm_configs(problem, problem_cols)))
+            warm_hashes = Set(hash_config.(warm))
+            isempty(warm) || println(" - warm start: $(length(warm)) configurations of earlier results first")
 
             # determine time limits and intervals
             println(" - time limit: $(prettytime(time_limits[problem]))")
@@ -2088,7 +2131,7 @@ function main()
                 job_submitter = errormonitor(@async begin
                     # the task's own random number generator draws the random order
                     SEED === nothing || Random.seed!(SEED)
-                    for config in config_iterator(problem)
+                    for config in Iterators.flatten((warm, config_iterator(problem)))
                         try
                             # only process new configurations
                             h = hash_config(config)
@@ -2776,6 +2819,11 @@ function main()
                 empty!(compile_pool)
             end
 
+            # whether the best configuration came from the warm start
+            problem_rows = all_configs[(all_configs.name .== problem.name) .& (all_configs.status .== "success"), :]
+            warm_best = nrow(problem_rows) > 0 && !isempty(warm_hashes) &&
+                        hash_config(problem_rows[argmin(warm_time.(problem_rows.time)), :]) in warm_hashes
+
             # how much the measurement worker grew during the problem (see limit_heap)
             measurement_growth_mib = NaN
             if measurement_start_rss !== nothing && measurement_peak_rss[] > 0
@@ -2793,7 +2841,8 @@ function main()
                     "measurement_workers_started_before", "measurement_workers_started_during",
                     "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
                     "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
-                    "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib"], ",")
+                    "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib",
+                    "warm_start_configs", "warm_start_best"], ",")
             # (resuming on the CSV of an older tuner, with other columns: that one is moved aside)
             if isfile(tc_times_path) && readline(tc_times_path) != tc_times_header
                 mv(tc_times_path, "$(tc_times_path).other-columns"; force = true)
@@ -2813,7 +2862,7 @@ function main()
                     compile_workers_stopped_for_memory[], rd(measurement_worker_rss),
                     rd(worker_rss() / 2^20), nominal_compile_workers, rd(tc_clock[] - time_spent_for_problem),
                     compile_workers_recycled[], compile_workers_recycled_in_place[], rd(own_memory() / 2^20),
-                    rd(measurement_growth_mib)], ","))
+                    rd(measurement_growth_mib), length(warm), Int(warm_best)], ","))
             end
             println(" - excluded from the problem's time: $(prettytime(excluded_time)); first measurement " *
                     "after $(prettytime(first_measured[])) of its time (see $(basename(tc_times_path)))")
