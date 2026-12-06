@@ -1564,13 +1564,25 @@ function main()
             end
             open("$(config_path).invalid.log", "a") do io
                 println(io, "$(Dates.now()) checkpoint: $(length(bad)) invalid entries in $(nrow(snapshot)) rows")
-                # (bounded: whatever passed the check can be printed, but not necessarily briefly)
+                # first what is wrong where, without touching anything else (on ripper, on
+                # 6 December 2026, logging the rest of the rows hung twice)
+                for (name, i, ptr, why) in bad
+                    println(io, "   row $i, column $name: $why ($(repr(ptr)))")
+                end
+                flush(io)
+                # then the rest of the rows: only the columns the check covers and passed (plain
+                # vectors), every value briefly, one at a time
+                checked = Set(c for c in names(snapshot) if snapshot[!, c] isa Vector)
                 brief(x) = x isa AbstractVector && length(x) > 32 ? "<$(length(x)) elements>" :
                            x isa AbstractString && ncodeunits(x) > 200 ? "<$(ncodeunits(x)) bytes>" : repr(x)
-                for (name, i, ptr, why) in bad
-                    row = join(["$c=$(brief(snapshot[i, c]))" for c in valid_cols[i] if c != "status"], ", ")
-                    println(io, "   row $i, column $name: $why ($(repr(ptr))); the rest of the row: $row")
-                    flush(io)
+                for i in unique(b[2] for b in bad)
+                    print(io, "   row $i:")
+                    for c in valid_cols[i]
+                        (c == "status" || !(c in checked)) && continue
+                        print(io, " $c=", brief(snapshot[i, c]))
+                        flush(io)
+                    end
+                    println(io)
                 end
             end
             @error "Checkpoint: $(length(bad)) invalid entries in the results (memory corruption?), in column(s) " *
