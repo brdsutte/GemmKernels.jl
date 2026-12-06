@@ -251,27 +251,49 @@ function readable(p::Ptr{Cvoid}, n::Integer)
     end
 end
 function invalid_entries(df)
-    bad = Tuple{String, Int, UInt}[]
+    bad = Tuple{String, Int, UInt, String}[]   # column, row, pointer, what is wrong
     for name in names(df)
         col = df[!, name]
         T = eltype(col)
         (col isa Vector && !isbitstype(T) && !Base.isbitsunion(T)) || continue
         types = Base.uniontypes(T)
         # the type tags allowed (read from a fresh instance of each type: Julia stores small
-        # integer tags for some types, such as String, instead of a pointer to the type)
+        # integer tags for some types, such as String, instead of a pointer to the type), and
+        # what each is: a string (its length, then its bytes), a vector (a pointer to its data,
+        # its memory, its length; Julia 1.11 and later) or something else (missing)
         instances = Any[S === String ? String(UInt8['a']) : S === Missing ? missing :
                         S isa DataType && S <: Vector && isconcretetype(S) ? S() : nothing for S in types]
-        tags = any(isnothing, instances) ? nothing :
-               Set{UInt}(GC.@preserve(x, unsafe_load(Ptr{UInt}(pointer_from_objref(x)) - 8) & ~UInt(15)) for x in instances)
+        kinds = any(isnothing, instances) ? nothing :
+            Dict{UInt, Tuple{Symbol, Int}}(
+                GC.@preserve(x, unsafe_load(Ptr{UInt}(pointer_from_objref(x)) - 8) & ~UInt(15)) =>
+                    (x isa String ? (:string, 1) :
+                     x isa Vector ? (:vector, isbitstype(eltype(x)) ? sizeof(eltype(x)) : sizeof(Ptr{Cvoid})) :
+                     (:other, 0))
+                for x in instances)
         valid = Set{UInt}()
         GC.@preserve col for i in eachindex(col)
             p = unsafe_load(Ptr{Ptr{Cvoid}}(pointer(col)), i)
             u = UInt(p)
-            u == 0 && (push!(bad, (name, i, u)); continue)      # (#undef)
+            u == 0 && (push!(bad, (name, i, u, "unassigned")); continue)
             u in valid && continue
-            ok = u % 8 == 0 && readable(p - 8, 32)
-            ok && tags !== nothing && (ok = (unsafe_load(Ptr{UInt}(p - 8)) & ~UInt(15)) in tags)
-            ok ? push!(valid, u) : push!(bad, (name, i, u))
+            why = ""
+            if u % 8 != 0 || !readable(p - 8, 32)
+                why = "unreadable"
+            elseif kinds !== nothing
+                kind = get(kinds, unsafe_load(Ptr{UInt}(p - 8)) & ~UInt(15), nothing)
+                if kind === nothing
+                    why = "wrong type"
+                elseif kind[1] === :string
+                    len = unsafe_load(Ptr{UInt}(p))
+                    why = len > 1 << 16 ? "length $len" : len > 0 && !readable(p + 8, min(len, 64)) ? "unreadable bytes" : ""
+                elseif kind[1] === :vector
+                    data = unsafe_load(Ptr{Ptr{Cvoid}}(p))
+                    len = unsafe_load(Ptr{UInt}(p), 3)
+                    why = len > 1 << 16 ? "length $len" :
+                          len > 0 && !readable(data, min(len * kind[2], 64)) ? "unreadable data" : ""
+                end
+            end
+            isempty(why) ? push!(valid, u) : push!(bad, (name, i, u, why))
         end
     end
     return bad
@@ -1519,8 +1541,8 @@ function main()
         # in the table (the same rows: nothing yields in between), before anything is logged
         bad = invalid_entries(snapshot)
         if !isempty(bad)
-            valid_cols = Dict(i => setdiff(names(snapshot), [b[1] for b in bad if b[2] == i]) for (_, i, _) in bad)
-            for (name, i, _) in bad
+            valid_cols = Dict(i => setdiff(names(snapshot), [b[1] for b in bad if b[2] == i]) for (_, i, _, _) in bad)
+            for (name, i, _, _) in bad
                 T = eltype(snapshot[!, name])
                 placeholder = String <: T ? "invalid" : Vector{Int} <: T ? Int[] : Missing <: T ? missing : nothing
                 if placeholder !== nothing
@@ -1534,9 +1556,13 @@ function main()
             end
             open("$(config_path).invalid.log", "a") do io
                 println(io, "$(Dates.now()) checkpoint: $(length(bad)) invalid entries in $(nrow(snapshot)) rows")
-                for (name, i, ptr) in bad
-                    row = join(["$c=$(snapshot[i, c])" for c in valid_cols[i] if c != "status"], ", ")
-                    println(io, "   row $i, column $name: $(repr(ptr)); the rest of the row: $row")
+                # (bounded: whatever passed the check can be printed, but not necessarily briefly)
+                brief(x) = x isa AbstractVector && length(x) > 32 ? "<$(length(x)) elements>" :
+                           x isa AbstractString && ncodeunits(x) > 200 ? "<$(ncodeunits(x)) bytes>" : repr(x)
+                for (name, i, ptr, why) in bad
+                    row = join(["$c=$(brief(snapshot[i, c]))" for c in valid_cols[i] if c != "status"], ", ")
+                    println(io, "   row $i, column $name: $why ($(repr(ptr))); the rest of the row: $row")
+                    flush(io)
                 end
             end
             @error "Checkpoint: $(length(bad)) invalid entries in the results (memory corruption?), in column(s) " *
