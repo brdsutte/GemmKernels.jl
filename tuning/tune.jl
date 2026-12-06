@@ -33,7 +33,9 @@ if "GK_PEEK_DURATION" ∈ keys(ENV)
     Profile.init(; n = 10^7, delay = 0.001)
 end
 
-const PROGRESS_OUTPUT = if "GK_PROGRESS_OUTPUT" ∈ keys(ENV)
+# (only in the tuner's own process: every worker includes this file too, and opening the file
+# for writing there emptied it each time a worker started)
+const PROGRESS_OUTPUT = if "GK_PROGRESS_OUTPUT" ∈ keys(ENV) && myid() == 1
     io = open(ENV["GK_PROGRESS_OUTPUT"], "w")
     IOContext(io, :color => true)
 else
@@ -744,6 +746,75 @@ function remove_worker(worker)
         log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
         @error "Failed to stop worker $worker\n$log"
     end
+end
+
+# Saving the results (the checkpoints) in a helper process: on ripper (RTX 4070, 64 CPU threads)
+# the tuner hung for good in Arrow.write (6 December 2026, 21:35, after 8 bytes of the file, with
+# all of its threads idle), as it seems to have hung before, and it crashed twice in Arrow.write.
+# With more than one thread, Arrow.write hands the writing to a task on another thread; the
+# helper process has one thread, so Arrow.write writes in the task that calls it. The tuner
+# waits for the helper at most GK_SAVE_TIMEOUT seconds (default 600): when the helper takes
+# longer, fails or crashes, it is stopped (a new one starts for the next save), the error is
+# logged, and the results stay in memory for the next checkpoint. GK_SAVE_HELPER=0 saves in the
+# tuner's own process, as before.
+const SAVE_HELPER = get(ENV, "GK_SAVE_HELPER", "1") == "1"
+const SAVE_TIMEOUT = parse(Float64, get(ENV, "GK_SAVE_TIMEOUT", "600"))
+const saver = Ref(0)
+# what the helper runs (defined there by start_saver; here so that a remote call can name it)
+save_arrow(table, path) = (Arrow.write(path, table); filesize(path))
+function start_saver()
+    exename = first(Base.julia_cmd().exec)
+    if isassigned(systemd_slice)
+        runner = `systemd-run --quiet --user --scope --slice $(systemd_slice[])`
+        exename = `$runner $exename`
+    end
+    w = only(addprocs(1; exename, exeflags = ["--project=$(Base.active_project())", "--threads=1"],
+                      env = ["JULIA_NUM_THREADS" => "1", "OPENBLAS_NUM_THREADS" => "1"]))
+    remotecall_eval(Main, w, quote
+        using DataFrames
+        import Arrow
+        save_arrow(table, path) = (Arrow.write(path, table); filesize(path))
+    end)
+    return w
+end
+function stop_saver()
+    saver[] == 0 && return
+    saver[] in workers() && remove_worker(saver[])
+    saver[] = 0
+end
+# write `table` to `path` (Arrow); whether it worked
+function save_table(table, path)
+    SAVE_HELPER || (Arrow.write(path, table); return true)
+    for attempt in 1:2
+        if saver[] == 0 || !(saver[] in workers())
+            saver[] = 0
+            t0 = time()
+            try
+                saver[] = start_saver()
+                println(" - started the helper process that saves the results (worker $(saver[])) in $(prettytime(time() - t0))")
+            catch err
+                @error "Could not start the helper process that saves the results: $(sprint(showerror, err))"
+                break
+            end
+        end
+        w = saver[]
+        task = @async remotecall_fetch(save_arrow, w, table, path)
+        if timedwait(() -> istaskdone(task), SAVE_TIMEOUT; pollint = 0.5) === :ok
+            try
+                fetch(task)
+                return true
+            catch err
+                msg = sprint(showerror, err isa TaskFailedException ? err.task.exception : err)
+                @error "Saving the results failed in the helper process (worker $w, attempt $attempt): " *
+                       join(first(split(msg, '\n'), 3), " | ")
+            end
+        else
+            @error "Saving the results took the helper process (worker $w, attempt $attempt) over " *
+                   "$(prettytime(SAVE_TIMEOUT)): stopping it"
+        end
+        stop_saver()
+    end
+    return false
 end
 
 # The resident memory of this process, in bytes: compilation workers serve several problems in
@@ -1639,8 +1710,12 @@ function main()
             @error "Checkpoint: $(length(bad)) invalid entries in the results (memory corruption?), in column(s) " *
                    "$(join(unique(first.(bad)), ", ")); replaced, see $(config_path).invalid.log"
         end
-        Arrow.write(temp_path, snapshot)
-        mv(temp_path, config_path; force=true)
+        if save_table(snapshot, temp_path)
+            mv(temp_path, config_path; force=true)
+        else
+            rm(temp_path; force = true)
+            @error "Checkpoint: the results could not be saved; they stay in memory, and the next checkpoint tries again"
+        end
     end
 
     # Rows with the placeholders of invalid entries are no configurations (see placeholder_row)
@@ -3085,7 +3160,7 @@ function main()
         # next problem too)
         if workers() != [myid()]
             for worker in workers()
-                (worker == measurement_worker[] || worker in compile_pool) && continue
+                (worker == measurement_worker[] || worker in compile_pool || worker == saver[]) && continue
                 try
                     rmprocs(worker; waitfor=30)
                 catch err
@@ -3097,6 +3172,7 @@ function main()
     end
 
     # the measurement and compilation workers outlived their problems: remove them now
+    stop_saver()
     leftover = filter(w -> w in workers(), vcat(compile_pool,
                       measurement_worker[] === nothing ? Int[] : [measurement_worker[]]))
     if !isempty(leftover)
