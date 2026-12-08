@@ -11,7 +11,7 @@
 #   C. Does the best configuration stay the best with an operation? The best GK_EW_TOP
 #      configurations of the sweep (by their time in it), timed without and with operations.
 #   D. Another semiring: the (+, max) contraction, D = max over k of A + B, with our kernels on
-#      CUDA cores (Operator.TropicalFPUOp, a few block shapes), against a straightforward CUDA.jl
+#      CUDA cores (GemmKernels.Operator.TropicalFPUOp, a few block shapes), against a straightforward CUDA.jl
 #      implementation (the operands permuted into matrices, a kernel with a thread per output
 #      element, and the result permuted back). cuTENSOR has no such contraction.
 #
@@ -38,6 +38,10 @@ src = read(joinpath(@__DIR__, "tune.jl"), String)
 call = "if !isinteractive() && myid() == 1\n    main()\nend"
 occursin(call, src) || error("tune.jl no longer ends with its usual call of main(): update elementwise-tests.jl")
 include_string(Main, replace(src, call => ""), joinpath(@__DIR__, "tune.jl"))
+
+# configs.jl's helpers (module Configs; prepare, verify and the like are exported, these are not)
+using .Configs: elementwise_functions, ew_relu, padded_view, pad_extents, padding_multiples
+const cuTENSOR = Configs.cuTENSOR
 
 const EW_OUT = get(ENV, "GK_EW_OUT", pwd())
 mkpath(EW_OUT)
@@ -332,11 +336,11 @@ function tropical_test(tcs)
                 d = CUDA.zeros(Float32, padded[modes_d]...)
                 view(a, map(n -> 1:n, ext[modes_a])...) .= a0
                 view(b, map(n -> 1:n, ext[modes_b])...) .= b0
-                plan = Tensors.ContractionPlan(1, a, Tensors.TensorDescriptor(a), modes_a, b, Tensors.TensorDescriptor(b), modes_b,
-                                               1, c, Tensors.TensorDescriptor(c), modes_d, d, Tensors.TensorDescriptor(d), modes_d;
-                                               operator = Operator.TropicalFPUOp, computeType = Float32, accumulateType = Float32,
+                plan = GemmKernels.Tensors.ContractionPlan(1, a, GemmKernels.Tensors.TensorDescriptor(a), modes_a, b, GemmKernels.Tensors.TensorDescriptor(b), modes_b,
+                                               1, c, GemmKernels.Tensors.TensorDescriptor(c), modes_d, d, GemmKernels.Tensors.TensorDescriptor(d), modes_d;
+                                               operator = GemmKernels.Operator.TropicalFPUOp, computeType = Float32, accumulateType = Float32,
                                                blockShape = shape)
-                run = () -> Tensors.contraction!(plan, 1, a, b, 1, c, d)
+                run = () -> GemmKernels.Tensors.contraction!(plan, 1, a, b, 1, c, d)
                 run()
                 result = Array(view(d, map(n -> 1:n, ext[modes_d])...))
                 ok = isapprox(result, expected; rtol = 1e-6)
