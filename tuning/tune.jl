@@ -1665,8 +1665,17 @@ function main()
         temp_path = "$(config_path).$(getpid())"
         # write a copy: Arrow.write yields to other tasks, and the sweep's tasks add rows and
         # change statuses meanwhile, which left the column lengths in the file's metadata out
-        # of step with the data written (unreadable string and list columns); copy does not yield
-        snapshot = copy(all_configs)
+        # of step with the data written (unreadable string and list columns)
+        # The copy in one go, in this task: the job submitter and the result processing (tasks of
+        # this thread) change the table, and must not run during the copy. DataFrames' copy, for
+        # 100,000 rows or more and with more than one thread, copies the columns in tasks on other
+        # threads and waits for them, letting this thread's other tasks run meanwhile: rows were
+        # added during the copy, and the copy got columns of unequal lengths (ripper, 7 December
+        # 2026), or, when a column grew (and moved) while another thread copied it, entries
+        # pointing to freed memory. Those were the "invalid entries", and the crashes (in the
+        # garbage collector and in Arrow.write) and hangs that came with them, on ripper only
+        # (larger tables, more rows added per second); never in the table itself (GK_CHECK_TABLE).
+        snapshot = DataFrame([copy(c) for c in eachcol(all_configs)], names(all_configs); copycols = false)
         # entries that would crash Arrow.write (see invalid_entries): replaced, in the copy and
         # in the table (the same rows: nothing yields in between), before anything is logged
         bad = invalid_entries(snapshot)
