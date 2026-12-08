@@ -164,14 +164,17 @@ function assemble(asm)
     end
 end
 
-const KERNELS = [
+# the asynchronous kernels need compute capability 8.0 or higher
+supported(kname) = CAP >= v"8.0" || !startswith(kname, "async")
+
+const KERNELS = filter(k -> supported(k[1]), [
     "singlestage" => Kernel.matmul_singlestage,
     "pipelined" => Kernel.matmul_pipelined,
     "pipelined_ng" => Kernel.matmul_pipelined_ng,
     "async_2" => Kernel.matmul_pipelined_async(2),
     "async_3" => Kernel.matmul_pipelined_async(3),
     "async_4" => Kernel.matmul_pipelined_async(4),
-]
+])
 
 println("== GPU code generation for sm_$(CAP.major)$(CAP.minor) (no driver needed",
         HAVE_CUDA_RUNTIME ? ")" : "; no CUDA runtime found: building the compiler configuration manually, not linking libdevice)")
@@ -257,6 +260,7 @@ let modes = ([1, 2, 3], [2, 4, 1], [4, 3]), extents = [128, 64, 256, 64]
     sliced = [("singlestage_sliced_4", c -> Kernel.matmul_singlestage_sliced(4; copies = c)),
               ("pipelined_sliced_2", c -> Kernel.matmul_sliced(Kernel.matmul_pipelined, 2; copies = c)),
               ("async_3_sliced_4", c -> Kernel.matmul_sliced(Kernel.matmul_pipelined_async(3), 4; copies = c))]
+    filter!(s -> supported(s[1]), sliced)
     for (kname, make) in sliced, copies in (:block, :slice, :interleaved), d_col in (true, false)
         QUICK && kname == "pipelined_sliced_2" && continue
         check("TC abc-bda-dc, $kname, copies over the $copies, D col-major $d_col") do

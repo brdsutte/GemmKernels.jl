@@ -33,7 +33,7 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             shared_a_layout = Layout.Padded{Layout.UnsafeAlignedColMajor{Float16}, 8},
             shared_b_layout = Layout.Padded{Layout.UnsafeAlignedColMajor{Float16}, 8},
             shared_c_layout = Layout.UnsafeAlignedColMajor{Float32}, shared_d_layout = Layout.UnsafeAlignedColMajor{Float32},
-            operator, is_a_col_major = true, is_b_col_major = true)
+            operator = operator, is_a_col_major = true, is_b_col_major = true)
         transforms = (; global_to_shared_a = Transform.Elementwise(), global_to_shared_b = Transform.Elementwise())
         direct = Kernel.matmul_direct(Kernel.matmul_singlestage)
         @test_throws GemmKernels.ConfigError GemmKernels.check_kernel(conf(Operator.WMMAOp{16, 16, 16, Float16, Float32}), direct, v"8.9", transforms)
