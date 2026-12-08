@@ -77,11 +77,30 @@ operand_extents(problem, i) = problem.extents[problem.modes[i]]
 views(problem, data) = (padded_view(data[1], operand_extents(problem, 2)), padded_view(data[2], operand_extents(problem, 3)),
                         padded_view(data[3], operand_extents(problem, 1)), padded_view(data[4], operand_extents(problem, 1)))
 
+# Inputs in [-1, 1] rather than initialize_data's [0, 1): on positive inputs ReLU and Leaky ReLU
+# change nothing, so neither the check nor the work they do would show whether they were applied
+# (p34's first run, 8 December 2026). `a` and `b`: the logical elements of A and B.
+center!(x) = (x .= 2 .* x .- 1)
+# the result against the expected one, over the whole tensor (with inputs of both signs, single
+# elements near zero differ by more than a relative tolerance between summation orders)
+close_enough(ref, result) = isapprox(Float32.(ref), Float32.(result); rtol = 1e-2)
+# initialize_data with a configuration's padding, then the logical elements of A and B centered
+function initialize_padded!(problem, data, params)
+    initialize_data(problem, data...; params...)
+    padded = pad_extents(problem.extents, problem.modes,
+                         padding_multiples(params.BLOCK_M, params.BLOCK_N, params.BLOCK_K, params.EDGE))
+    for (x, i) in ((data[1], 2), (data[2], 3))
+        v = padded_view(x, padded[problem.modes[i]])
+        center!(view(v, map(n -> 1:n, operand_extents(problem, i))...))
+    end
+end
+
 # the expected result: cuTENSOR (GETT), with the operations as separate element-wise kernels
 function reference(problem, data, spec)
     op_a, op_b, _, op_d = elementwise_functions(spec)
     a, b, c, d = views(problem, data)
     initialize_data(problem, a, b, c, d)
+    center!(a); center!(b)
     op_a === identity || (a .= op_a.(a))
     op_b === identity || (b .= op_b.(b))
     copy!(d, c)
@@ -98,11 +117,11 @@ end
 function time_ours(problem, data, config, spec, ref)
     try
         params = create_params(config)
-        initialize_data(problem, data...; params...)
+        initialize_padded!(problem, data, params)
         args = prepare(problem, data...; params..., elementwise_op = spec)
         run = () -> execute(problem, data...; args...)
         run()
-        ok = verify(problem, ref, Array(args.data_d))
+        ok = close_enough(ref, Array(args.data_d))
         return timeit(run), ok
     catch err
         return nothing, first(split(sprint(showerror, err), '\n'))
@@ -116,18 +135,22 @@ function time_cutensor(problem, data, spec, ref; fused::Bool)
     op_a, op_b, _, op_d = elementwise_functions(spec)
     a, b, c, d = views(problem, data)
     initialize_data(problem, a, b, c, d)
+    center!(a); center!(b)
     copy!(d, c)
     id = cuTENSOR.CUTENSOR_OP_IDENTITY
     try
         if fused
+            # (cuTENSOR's contractions have no operator on the output D: cuTENSOR.jl's opOut is
+            # not passed on to cutensorCreateContraction, so it would be silently ignored)
+            op_d === identity || error("cuTENSOR's contractions have no operator on D")
             cut_op = f -> f === identity ? id : f === ew_relu ? cuTENSOR.CUTENSOR_OP_RELU :
                           error("cuTENSOR has no operator for $f")
             plan = cuTENSOR.plan_contraction(a, problem.modes[2], cut_op(op_a), b, problem.modes[3], cut_op(op_b),
-                                             d, problem.modes[1], id, cut_op(op_d);
+                                             d, problem.modes[1], id, id;
                                              algo = cuTENSOR.CUTENSOR_ALGO_DEFAULT, compute_type = problem.accumulate_type)
             run_fused = () -> cuTENSOR.contract!(plan, problem.alpha, a, b, problem.beta, d)
             run_fused()
-            ok = verify(problem, ref, Array(d))
+            ok = close_enough(ref, Array(d))
             return timeit(run_fused), ok
         else
             # the separate element-wise kernels run over the operands' memory as flat, contiguous
@@ -151,7 +174,7 @@ function time_cutensor(problem, data, spec, ref; fused::Bool)
                 op_d === identity || (df .= op_d.(df))
             end
             run_unfused()
-            ok = verify(problem, ref, Array(d))
+            ok = close_enough(ref, Array(d))
             t = timeit(run_unfused)
             buf_a === nothing || CUDA.unsafe_free!(buf_a)
             buf_b === nothing || CUDA.unsafe_free!(buf_b)
