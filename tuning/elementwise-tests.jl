@@ -130,22 +130,31 @@ function time_cutensor(problem, data, spec, ref; fused::Bool)
             ok = verify(problem, ref, Array(d))
             return timeit(run_fused), ok
         else
-            a2 = op_a === identity ? a : similar(a)
-            b2 = op_b === identity ? b : similar(b)
+            # the separate element-wise kernels run over the operands' memory as flat, contiguous
+            # vectors (a broadcast over the reshaped views runs several times slower than the
+            # memory allows: p34, 8 December 2026); copies of A and B have the same layout
+            flat = (x, v) -> view(x, 1:length(v))
+            buf_a = op_a === identity ? nothing : similar(data[1])
+            buf_b = op_b === identity ? nothing : similar(data[2])
+            a2 = buf_a === nothing ? a : padded_view(buf_a, operand_extents(problem, 2))
+            b2 = buf_b === nothing ? b : padded_view(buf_b, operand_extents(problem, 3))
+            af, bf, df = flat(data[1], a), flat(data[2], b), flat(data[4], d)
+            a2f = buf_a === nothing ? af : flat(buf_a, a)
+            b2f = buf_b === nothing ? bf : flat(buf_b, b)
             plan = cuTENSOR.plan_contraction(a2, problem.modes[2], id, b2, problem.modes[3], id,
                                              d, problem.modes[1], id, id;
                                              algo = cuTENSOR.CUTENSOR_ALGO_DEFAULT, compute_type = problem.accumulate_type)
             run_unfused = () -> begin
-                op_a === identity || (a2 .= op_a.(a))
-                op_b === identity || (b2 .= op_b.(b))
+                op_a === identity || (a2f .= op_a.(af))
+                op_b === identity || (b2f .= op_b.(bf))
                 cuTENSOR.contract!(plan, problem.alpha, a2, b2, problem.beta, d)
-                op_d === identity || (d .= op_d.(d))
+                op_d === identity || (df .= op_d.(df))
             end
             run_unfused()
             ok = verify(problem, ref, Array(d))
             t = timeit(run_unfused)
-            a2 === a || CUDA.unsafe_free!(a2)
-            b2 === b || CUDA.unsafe_free!(b2)
+            buf_a === nothing || CUDA.unsafe_free!(buf_a)
+            buf_b === nothing || CUDA.unsafe_free!(buf_b)
             return t, ok
         end
     catch err
@@ -368,9 +377,9 @@ if "A" in EW_TESTS
     operations_test("A", tc_list("GK_EW_TCS_A", "all"), ["none", "relu@ABD", "leaky_relu@ABD"]; fused_cutensor = true)
 end
 if "B" in EW_TESTS
-    say("== B. cost ladder: operations on A only and on D only")
+    say("== B. cost ladder: operations on A only and on D only (cuTENSOR: separate kernels, and fused where it can)")
     specs = ["none"; ["$op@$where" for op in ("relu", "leaky_relu", "relu6", "silu", "gelu") for where in ("A", "D")]]
-    operations_test("B", tc_list("GK_EW_TCS_B", "1,9,12,20,31"), specs; fused_cutensor = false)
+    operations_test("B", tc_list("GK_EW_TCS_B", "1,9,12,20,31"), specs; fused_cutensor = true)
 end
 if "C" in EW_TESTS
     specs = split(get(ENV, "GK_EW_OPS_C", "none,silu@A,gelu@D"), ',')
