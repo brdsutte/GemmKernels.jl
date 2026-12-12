@@ -63,7 +63,7 @@ function apply_machine_profile!()
     return
 end
 
-# whether a profile allows a phase 3 variant (its SHARED, DIRECT and MAXREGS, as the
+# whether a profile allows a phase 3 variant (its SHARED, DIRECT, MAXREGS and async direct epilogue, as the
 # configuration of the variant has them): its values of the options, the defaults where it
 # says nothing (default, off, none) (for tune.jl's GK_PHASE3_CONFIRM)
 function profile_allows(settings::Dict, config)
@@ -78,7 +78,10 @@ function profile_allows(settings::Dict, config)
     caps = filter(!isempty, strip.(split(get_("GK_MAXREGS_TUNE", ""), ',')))
     kernels = filter(!isempty, strip.(split(get_("GK_MAXREGS_KERNELS", ""), ',')))
     r = maxregs_of(config)
-    cap_ok = r === nothing || (string(r) in caps &&
+    # (the direct epilogue's own limits, tune.jl's async_direct_maxregs, come with GK_ASYNC_DIRECT)
+    cap_ok = r === nothing || is_async_direct(config) || (string(r) in caps &&
                               (isempty(kernels) || any(k -> startswith(config.kernel_str, k), kernels)))
-    return effective_shared(config) in allowed_shared && effective_direct(config) in allowed_direct && cap_ok
+    # (phase 3's async kernels with the direct epilogue: only with GK_ASYNC_DIRECT = tunable)
+    epilogue_ok = !is_async_direct(config) || get_("GK_ASYNC_DIRECT", "off") == "tunable"
+    return effective_shared(config) in allowed_shared && effective_direct(config) in allowed_direct && cap_ok && epilogue_ok
 end

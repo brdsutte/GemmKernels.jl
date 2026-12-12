@@ -1060,6 +1060,24 @@ const MAXREGS_KERNELS = String.(filter(!isempty, strip.(split(get(ENV, "GK_MAXRE
 # (11 December 2026; see GemmKernels.Tensors.SHARE_PERMUTE_BUFFERS). GK_SHARE_PERMUTE_BUFFERS=0:
 # a buffer per plan, as before (phase 3 with all of its options then ran out of GPU memory).
 GemmKernels.Tensors.SHARE_PERMUTE_BUFFERS[] = get(ENV, "GK_SHARE_PERMUTE_BUFFERS", "1") != "0"
+# The asynchronous kernels with C and D straight between the registers and global memory
+# (12 December 2026; Kernel.matmul_direct around matmul_pipelined_async, kernel strings
+# pipelined_async[_db]_<stages>_direct): GK_ASYNC_DIRECT=tunable has phase 3 time, for every
+# candidate with an async kernel (no split-K), the same configuration unsliced with mma.sync (which
+# the direct epilogue needs) and the direct epilogue too (tune.jl's phase3_epilogue); default off.
+# Without the 64 KiB of shared memory for D (at 128 x 128), the unsliced async kernels fit two
+# thread blocks per SM: in p63 (RTX 4070) they went from 9-31% behind the fastest configuration to
+# -1.4% to +0.4% on TC2, 12, 20-22 and 28 (with swizzle_all). Their stores go along D's first
+# (stride-1) mode: where that mode is short (24 in TC32, 36, 40) they were 3-5 times slower, so
+# only for contractions whose D has a first mode of at least GK_ASYNC_DIRECT_MIN_RUN elements
+# (default 64).
+const ASYNC_DIRECT_MODE = let v = get(ENV, "GK_ASYNC_DIRECT", "off")
+    v in ("off", "tunable") || error("GK_ASYNC_DIRECT must be off or tunable, not $v")
+    Symbol(v)
+end
+const ASYNC_DIRECT_MIN_RUN = parse(Int, get(ENV, "GK_ASYNC_DIRECT_MIN_RUN", "64"))
+# whether a configuration is phase 3's async kernel with the direct epilogue
+is_async_direct(row) = (k = String(row.kernel_str); startswith(k, "pipelined_async") && endswith(k, "_direct"))
 # a configuration's register limit: its MAXREGS column where there is one (an integer, or a
 # string: "" for none), else none
 function maxregs_of(row)

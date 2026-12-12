@@ -1202,20 +1202,54 @@ function phase3_maxregs(config)
     return unique([own_str; string.(caps)])
 end
 
+# With GK_ASYNC_DIRECT=tunable, for a candidate with an async kernel and no split-K, also the
+# same configuration unsliced, with mma.sync and the direct epilogue (12 December 2026; see
+# ASYNC_DIRECT_MODE): "" (the configuration's own epilogue) and "direct", where D's first mode
+# has at least GK_ASYNC_DIRECT_MIN_RUN elements.
+function phase3_epilogue(problem, config, split_k)
+    ASYNC_DIRECT_MODE === :tunable || return [""]
+    k = String(config.kernel_str)
+    (startswith(k, "pipelined_async") && !endswith(k, "_direct") && split_k == 1) || return [""]
+    problem.extents[first(problem.modes[1])] >= ASYNC_DIRECT_MIN_RUN || return [""]
+    return ["", "direct"]
+end
+# the register limits of the direct epilogue's variants, whatever GK_MAXREGS_TUNE and
+# GK_MAXREGS_KERNELS say: none, and the largest that fits one block more per SM (p63: with ~200
+# registers, the direct kernels only caught up with the shared epilogue at 2 blocks per SM)
+function async_direct_maxregs(config)
+    threads = 32 * config.WARPS_M * config.WARPS_N
+    blocks(r) = 65536 ÷ (cld(min(r, 65536 ÷ threads ÷ 8 * 8), 8) * 8 * threads)
+    caps = filter(r -> blocks(r) == blocks(255) + 1, 64:8:248)
+    return isempty(caps) ? [""] : ["", string(maximum(caps))]
+end
+# a configuration with the direct epilogue: unsliced, with mma.sync (nothing where that does not fit)
+function async_direct_config(config)
+    c = operator_of(config) == "mma" ? as_namedtuple(config) : with_operator(config, "mma")
+    c === nothing && return nothing
+    return merge(c, (; kernel_str = replace(String(c.kernel_str), r"_sliced_\d+$" => "") * "_direct"))
+end
+
 function phase3_variants(problem, config)
     out = []
     params = create_params(config)
     placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
-    sliced = Kernel.slice_count(params.kernel) > 1
     for op in OPERATOR_CHOICE, loops in phase3_loops(config), shared in phase3_shared(config),
-        direct in phase3_direct(config), maxregs in phase3_maxregs(config)
+        direct in phase3_direct(config), epi in phase3_epilogue(problem, config, params.SPLIT_K),
+        maxregs in (epi == "direct" ? async_direct_maxregs(config) : phase3_maxregs(config))
         opconfig = with_operator(config, op)
         opconfig === nothing && continue
+        # (the direct epilogue always has mma.sync: once, with the first operator of the list)
+        if epi == "direct"
+            op == first(OPERATOR_CHOICE) || continue
+            opconfig = async_direct_config(opconfig)
+            opconfig === nothing && continue
+        end
         opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops, SHARED = shared, DIRECT = direct, MAXREGS = maxregs))
+        sliced = epi == "direct" ? false : Kernel.slice_count(params.kernel) > 1
         for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
             row = merge(opconfig, (; COPIES = string(copies)))
-            push!(out, (; op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced))
+            push!(out, (; op, loops, shared, direct, maxregs, epi, opconfig, copies, row, placements, sliced))
         end
     end
     return out
@@ -1362,15 +1396,16 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         schemes_timed = Dict{String, Set{Symbol}}()
-        for (; op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
-            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops/$shared/$direct/$maxregs")
+        for (; op, loops, shared, direct, maxregs, epi, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
+            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops/$shared/$direct/$maxregs/$epi")
             params = create_params(row)
             for alpha in placements
                 args = try
                     prepare(problem, data...; params..., ALPHA = alpha)
                 catch err
-                    # an operator other than the tuned one may not fit (e.g. shared memory)
-                    (op != "wmma" && err isa GemmKernels.ConfigError) || rethrow()
+                    # an operator other than the tuned one, or the direct epilogue, may not fit (e.g.
+                    # shared memory)
+                    ((op != "wmma" || epi == "direct") && err isa GemmKernels.ConfigError) || rethrow()
                     break
                 end
                 if sliced
@@ -1384,7 +1419,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                                    run = () -> execute(problem, data...; args...), plan = args.plan,
                                    # the same variant without a register limit (see phase3_maxregs)
                                    maxregs = isempty(maxregs) ? nothing : parse(Int, maxregs),
-                                   twin = (objectid(config), op, loops, shared, direct, string(copies), alpha)))
+                                   twin = (objectid(config), op, loops, shared, direct, epi, string(copies), alpha)))
             end
         end
     end
@@ -1446,7 +1481,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         ours = [v for v in variants if v.kind == :ours && !isempty(v.times)]
         fastest_of = vs -> isempty(vs) ? nothing : vs[argmin([minimum(v.times) for v in vs])]
         is_plain = v -> effective_shared(v.config) == "default" && effective_direct(v.config) == "off" &&
-                      maxregs_of(v.config) === nothing
+                      maxregs_of(v.config) === nothing && !is_async_direct(v.config)
         picks = Any[("all", fastest_of(ours)), ("plain", fastest_of(filter(is_plain, ours)))]
         isempty(PHASE3_CONFIRM_PROFILE) ||
             push!(picks, ("profile", fastest_of(filter(v -> profile_allows(PHASE3_CONFIRM_PROFILE, v.config), ours))))
